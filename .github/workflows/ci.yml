@@ -9,6 +9,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
       job:
@@ -198,6 +199,9 @@ jobs:
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh
       - run: typos
+      # A required check that never reports blocks every merge: each workflow that posts `ci` must run on every event the branch rules wait for.
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - run: ci-verdict workflows
 
   # The one check to require. On main it also lists the merges this run covers.
   ci:
@@ -209,11 +213,8 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts
-      - run: scripts/ci-result.sh
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
@@ -224,4 +225,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b
+        uses: tinkworks/ci-verdict/red-main@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
