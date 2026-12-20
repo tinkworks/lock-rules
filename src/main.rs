@@ -6,7 +6,7 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use lock_rules::{Kind, Lock, compare, stale};
+use lock_rules::{Denied, Deny, Kind, Lock, compare, deny, stale};
 
 #[derive(Parser)]
 #[command(
@@ -16,7 +16,7 @@ use lock_rules::{Kind, Lock, compare, stale};
     about,
     after_help = "Fails when a package's checksum changes without its version, when a crate gains another \
                   version, and when a package comes from a source the old lockfile didn't use.\n\n\
-                  Exit codes: 0 nothing needs a person, 1 something does, 2 can't compare."
+                  Exit codes: 0 nothing needs a person, 1 something does, 2 can't compare or can't tell."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,6 +30,10 @@ struct Cli {
     /// The lockfile, relative to the current directory (repeatable: each is checked, whatever the others show).
     #[arg(long, default_value = "Cargo.lock")]
     lock: Vec<PathBuf>,
+    /// A cargo-deny configuration, relative to the current directory: report what the change does that its bans, skips and
+    /// sources forbid. Another version and a new source are then warnings, since it decides about them.
+    #[arg(long, value_name = "PATH")]
+    deny_toml: Option<PathBuf>,
     /// Accept another version of this crate (repeatable).
     #[arg(long, value_name = "CRATE")]
     allow_duplicate: Vec<String>,
@@ -118,6 +122,9 @@ fn check_stale(lock: &Path, with: &Path, github: bool) -> anyhow::Result<ExitCod
     Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
+/// The configuration at the base, if it was there, and now.
+type Policies = (Option<Deny>, Deny);
+
 fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     // Started first, so that it's ready when the merge base is known: most of git's time here is starting.
     let mut files = Command::new("git");
@@ -125,21 +132,26 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     let files = files.spawn().context("start git")?;
     let (start, head) = merge_base(&cli.base, cli.head.as_deref())?;
     let sides = if cli.head.is_some() { vec![&start, &head] } else { vec![&start] };
-    let files = said_about(files, &sides, &cli.lock)?;
+    let paths: Vec<&PathBuf> = cli.deny_toml.iter().chain(&cli.lock).collect();
+    let files = said_about(files, &sides, &paths)?;
     let mut files = &files[..];
     let mut worst = 0;
+    let policies = match &cli.deny_toml {
+        Some(path) => Some(policies(cli, path, &mut files, &start, &head)?),
+        None => None,
+    };
+    if let Some((_, now)) = &policies {
+        eprintln!("lock-rules: left to cargo-deny: {}", now.left().join(", "));
+    }
     for lock in &cli.lock {
         // Both are taken before either is judged, so that the next lockfile starts at its own.
-        let old = next_file(&mut files, &start, lock);
-        let new = match &cli.head {
-            Some(_) => next_file(&mut files, &head, lock),
-            None => std::fs::read_to_string(lock).with_context(|| format!("read {}", lock.display())),
-        };
+        let old = next_file(&mut files, &start, lock).and_then(|text| there(text, &start, lock));
+        let new = new_side(cli, &mut files, &head, lock);
         let old = old.and_then(|text| Ok(Lock::parse(&text)?));
         let old = old.with_context(|| format!("{} at {start}, the merge base with {}", lock.display(), cli.base));
         let new = new.and_then(|text| Lock::parse(&text).with_context(|| format!("{}", lock.display())));
-        worst = worst.max(match judge(cli, lock, old, new) {
-            Ok(fine) => u8::from(!fine),
+        worst = worst.max(match judge(cli, lock, old, new, policies.as_ref()) {
+            Ok(code) => code,
             Err(e) => {
                 complain(&e, cli.github);
                 2
@@ -149,27 +161,53 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::from(worst))
 }
 
-/// Prints what changed in one lockfile, and says whether nothing needs a person.
-fn judge(cli: &Cli, lock: &Path, old: anyhow::Result<Lock>, new: anyhow::Result<Lock>) -> anyhow::Result<bool> {
+/// A file on the new side: from the commit, or from the disk without one.
+fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Result<String> {
+    match &cli.head {
+        Some(_) => next_file(files, head, path).and_then(|text| there(text, head, path)),
+        None => std::fs::read_to_string(path).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn policies(cli: &Cli, path: &Path, files: &mut &[u8], start: &str, head: &str) -> anyhow::Result<Policies> {
+    let old = next_file(files, start, path)?;
+    let new = new_side(cli, files, head, path)?;
+    let old = old.map(|text| Deny::parse(&text)).transpose();
+    let old = old.with_context(|| format!("{} at {start}, the merge base with {}", path.display(), cli.base))?;
+    Ok((old, Deny::parse(&new).with_context(|| format!("{}", path.display()))?))
+}
+
+/// Prints what changed in one lockfile, and gives its exit code.
+fn judge(cli: &Cli, lock: &Path, old: anyhow::Result<Lock>, new: anyhow::Result<Lock>, policies: Option<&Policies>) -> anyhow::Result<u8> {
     let (new, old) = (new?, old?);
-    let warn: Vec<Kind> = cli.warn.iter().map(|&kind| kind.into()).collect();
-    let report = compare(&old, &new, &cli.allow_duplicate, &warn).with_context(|| format!("{}", lock.display()))?;
+    let mut warn: Vec<Kind> = cli.warn.iter().map(|&kind| kind.into()).collect();
+    let mut denied = Denied::default();
+    if let Some((before, now)) = policies {
+        // These two are the configuration's to judge, by its own exceptions.
+        warn.extend([Kind::Duplicate, Kind::Source]);
+        denied = deny(&old, before.as_ref(), &new, now).with_context(|| format!("{}", lock.display()))?;
+    }
+    let mut report = compare(&old, &new, &cli.allow_duplicate, &warn).with_context(|| format!("{}", lock.display()))?;
+    report.warnings.append(&mut denied.warnings);
+    report.problems.append(&mut denied.problems);
     let several = cli.lock.len() > 1;
-    if several && !(report.changes.is_empty() && report.warnings.is_empty() && report.problems.is_empty()) {
+    let nothing = [&report.changes, &report.warnings, &report.problems, &denied.unsure].iter().all(|lines| lines.is_empty());
+    if several && !nothing {
         println!("{}:", harmless(&lock.display().to_string()));
     }
     for line in &report.changes {
         println!("{line}");
     }
-    for (level, found) in [(Level::Warning, &report.warnings), (Level::Problem, &report.problems)] {
+    for (level, found) in [(Level::Warning, &report.warnings), (Level::Problem, &report.problems), (Level::Problem, &denied.unsure)] {
         for text in found {
             println!("{}", finding(level, text, cli.github.then_some(lock)));
         }
     }
     let name = if several { format!("{}: ", harmless(&lock.display().to_string())) } else { String::new() };
     let warnings = if report.warnings.is_empty() { String::new() } else { format!(", {} warning(s)", report.warnings.len()) };
-    eprintln!("lock-rules: {name}{} change(s), {} problem(s){warnings}", report.changes.len(), report.problems.len());
-    Ok(report.problems.is_empty())
+    let unsure = if denied.unsure.is_empty() { String::new() } else { format!(", {} it can't tell", denied.unsure.len()) };
+    eprintln!("lock-rules: {name}{} change(s), {} problem(s){warnings}{unsure}", report.changes.len(), report.problems.len());
+    Ok(if denied.unsure.is_empty() { u8::from(!report.problems.is_empty()) } else { 2 })
 }
 
 #[derive(Clone, Copy)]
@@ -238,15 +276,15 @@ fn merge_base(base: &str, head: Option<&str>) -> anyhow::Result<(String, String)
     Ok((found, (*new_tip).to_owned()))
 }
 
-/// What `git cat-file --batch` says about each lockfile at each commit.
-fn said_about(mut files: Child, commits: &[&String], locks: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
+/// What `git cat-file --batch` says about each file at each commit.
+fn said_about(mut files: Child, commits: &[&String], paths: &[&PathBuf]) -> anyhow::Result<Vec<u8>> {
     // git takes one object per line, and drops a carriage return at its end.
-    for path in locks.iter().map(|lock| lock.display().to_string()) {
+    for path in paths.iter().map(|path| path.display().to_string()) {
         ensure!(!path.contains(['\n', '\r']), "{path:?} isn't a path git can be asked for");
     }
-    let objects: String = locks.iter().flat_map(|lock| commits.iter().map(|commit| object(commit, lock) + "\n")).collect();
+    let objects: String = paths.iter().flat_map(|path| commits.iter().map(|commit| object(commit, path) + "\n")).collect();
     // More could fill the pipe while git waits for us to read.
-    ensure!(objects.len() < 16384, "the paths of the {} lockfile(s) are too long to ask git for", locks.len());
+    ensure!(objects.len() < 16384, "the paths of the {} file(s) are too long to ask git for", paths.len());
     let mut stdin = files.stdin.take().context("git has no input")?;
     stdin.write_all(objects.as_bytes()).context("write to git")?;
     drop(stdin);
@@ -255,12 +293,21 @@ fn said_about(mut files: Child, commits: &[&String], locks: &[PathBuf]) -> anyho
     Ok(out.stdout)
 }
 
-/// Takes the next answer off `files`: `<id> <type> <size>`, the content and a line break, or one line if git has none.
-fn next_file(files: &mut &[u8], commit: &str, lock: &Path) -> anyhow::Result<String> {
-    let object = object(commit, lock);
+/// What [`next_file`] gave, if git had the file.
+fn there(text: Option<String>, commit: &str, path: &Path) -> anyhow::Result<String> {
+    text.with_context(|| format!("git has no file {}", object(commit, path)))
+}
+
+/// Takes the next answer off `files`: `<id> <type> <size>`, the content and a line break, or one line if git has none, which
+/// is `None` if that is because there is no such file.
+fn next_file(files: &mut &[u8], commit: &str, path: &Path) -> anyhow::Result<Option<String>> {
+    let object = object(commit, path);
     let end = files.iter().position(|&b| b == b'\n').with_context(|| format!("git said nothing about {object}"))?;
     let line = String::from_utf8_lossy(&files[..end]).into_owned();
     *files = &files[end + 1..];
+    if line.strip_suffix(" missing") == Some(object.as_str()) {
+        return Ok(None);
+    }
     let parts: Vec<&str> = line.split(' ').collect();
     let (kind, size) = match parts[..] {
         [_, kind @ ("blob" | "tree" | "commit" | "tag"), size] => (kind, size.parse::<usize>()?),
@@ -269,12 +316,12 @@ fn next_file(files: &mut &[u8], commit: &str, lock: &Path) -> anyhow::Result<Str
     let content = files.get(..size).with_context(|| format!("git stopped inside {object}"))?;
     *files = files.get(size + 1..).unwrap_or_default();
     ensure!(kind == "blob", "git has no file {object}");
-    String::from_utf8(content.to_vec()).with_context(|| format!("{object} isn't UTF-8"))
+    String::from_utf8(content.to_vec()).map(Some).with_context(|| format!("{object} isn't UTF-8"))
 }
 
 /// `./` makes git read the path from the current directory, not from the repository's root.
-fn object(commit: &str, lock: &Path) -> String {
-    format!("{commit}:./{}", lock.display())
+fn object(commit: &str, path: &Path) -> String {
+    format!("{commit}:./{}", path.display())
 }
 
 fn git(args: &[&str]) -> anyhow::Result<Output> {

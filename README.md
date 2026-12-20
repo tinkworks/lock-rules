@@ -1,7 +1,7 @@
 # lock-rules
 
-Shows what a change did to `Cargo.lock`, and fails on the parts that need a person. It reads two lockfiles and
-nothing else: no network, no compiling.
+Shows what a change did to `Cargo.lock`, and fails on the parts that need a person. It reads two lockfiles, and a
+`deny.toml` if you name one, and nothing else: no network, no compiling.
 
 ```console
 $ lock-rules --base origin/main
@@ -30,6 +30,7 @@ lock-rules --base v1.0.0 --head v1.1.0        # two commits
 lock-rules --lock Cargo.lock --lock desktop/Cargo.lock   # several lockfiles
 lock-rules --allow-duplicate syn              # accept a second version of one crate
 lock-rules --warn duplicate --warn source     # report those two as warnings, which don't fail
+lock-rules --deny-toml deny.toml              # judge duplicates, bans and sources by cargo-deny's configuration
 lock-rules --github                           # findings as GitHub annotations
 lock-rules stale --lock desktop/Cargo.lock --with Cargo.lock   # a second workspace's lockfile against the first
 ```
@@ -47,6 +48,52 @@ A lockfile that the change adds has nothing to be compared with: exit 2. List it
 Use `--warn` where cargo-deny decides duplicates and sources by its own list of exceptions: the change is still shown,
 and the verdict is left to cargo-deny. A changed checksum can't be a warning, and neither can anything `stale` finds.
 `--allow-duplicate` still silences a crate altogether.
+
+### By cargo-deny's configuration
+
+`--deny-toml` reports what the change does that a [cargo-deny](https://embarkstudios.github.io/cargo-deny/) configuration
+forbids, with cargo-deny's code and words. "Another version" and "a new source" are then warnings, since the configuration
+decides about them, and `--allow-duplicate` doesn't change what it decides.
+
+```console
+$ lock-rules --base origin/main --deny-toml deny.toml
++ openssl-sys 0.9.111 (via native-tls)
+! banned: crate 'openssl-sys = 0.9.111' is explicitly banned (TLS uses rustls)
+lock-rules: left to cargo-deny: advisories, licenses, bans.wildcards
+lock-rules: 1 change(s), 1 problem(s)
+```
+
+| Key | What is reported |
+| --- | --- |
+| `bans.deny` | `banned`, with `wrappers`, `reason` and `use-instead`; `deny-multiple-versions` |
+| `bans.multiple-versions`, `bans.skip-tree` | `duplicate`, at its lint level; `unmatched-skip-root` |
+| `bans.skip` | `unmatched-skip` and `unnecessary-skip`. cargo-deny only warns about these two and `unmatched-skip-root`; here they fail |
+| `[sources]` | `source-not-allowed`, `git-source-underspecified`, and `unmatched-source` and `unmatched-organization`, at their lint levels |
+| `graph.exclude`, `exclude-dev`, `exclude-unpublished` | What they leave out isn't reported |
+
+Both files are compared with the base, so only what the change adds counts: a banned version, a skip that is now of no use,
+a repository that isn't allowed, or a duplicate with more uncovered versions than before. If the base has no such file,
+everything is new.
+
+What the lockfile can't answer ends in `can't tell` and a reason, and the exit code is 2: run cargo-deny for the answer.
+
+- A new duplicate, unless `multiple-versions-include-dev = true`: cargo-deny doesn't count a version that only
+  dev-dependencies need, and the lockfile doesn't say which do.
+- `bans.allow`, `features`, `build`, `allow-build-scripts`, `std-replacements`, `workspace-dependencies` and the two
+  `default-features` levels, on every change, if they are on.
+- A change to `[advisories]`, `[licenses]`, wildcards, or the targets and features of `[graph]`.
+- A crate that `exclude-dev` or the like may leave out, a `skip-tree` with a `depth` over 2, a URL with an IP address, capital
+  letters in the host, `%` or another unusual part, and a `file:` repository.
+
+Advisories, licenses and wildcards themselves are never checked, as the line on stderr says: keep cargo-deny on `main` for
+them. A key that cargo-deny doesn't know is an error, except inside the sections that aren't read.
+
+The rules are those of cargo-deny 0.22.2 for a graph with every feature and target. A test holds them against cargo-deny on
+generated graphs (`cargo nextest run --run-ignored only`). In [mek](https://github.com/tinkworks/mek), with 396 packages, the
+check takes 43 ms and `cargo-deny --offline --locked check bans sources` 1.4 s (means of 15 runs, M3 Max under load,
+2026-12-20, `hyperfine -N --warmup 2`).
+
+### On GitHub
 
 `--github`, on the plain command and on `stale`, prints each `?` line as a `warning` and each `!` line as an `error`
 on the path given to `--lock`, so run it from the repository's root. GitHub shows them on the pull request's checks, at
@@ -73,6 +120,8 @@ lockfiles have, it says where `--lock` has fallen behind `--with`.
 | `! held only by the duplicates above, and also in several versions: a, b` | New duplicates that only other new duplicates hold, all on this one line: look at the ones above first |
 | `! ... comes from a new source` | A registry or git repository the old lockfile didn't use |
 | `? ...` | A duplicate or new source that `--warn` turned into a warning; listed after the changes, before the problems, and counted in the summary only when there are some |
+| `! banned: ...`, `! duplicate: ...` | `--deny-toml`: what cargo-deny would say, starting with its code |
+| `! ...; can't tell: ...` | `--deny-toml`: only cargo-deny can answer this one; exit 2 |
 | `! crate: version 0.1.0 here, 0.2.0 in F` | `stale`: the crate's own version differs |
 | `! crate: depends on foo here, not in F` | `stale`: `--lock` lists a dependency of the crate that `--with` doesn't |
 | `! crate: depends on a published foo here, not in F` | `stale`: both list your own `foo`, but only `--lock` also lists a published `foo` |
@@ -98,6 +147,10 @@ let report = compare(&old, &new, &["syn".to_owned()], &[Kind::Duplicate])?;
 // report.changes, report.warnings and report.problems hold one line of text per entry
 ```
 
+`deny(&old, Some(&Deny::parse(&old_toml)?), &new, &Deny::parse(&new_toml)?)` judges by a cargo-deny configuration. Pass
+`None` if the base had none. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
+`left` names the checks that are never made here.
+
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read
 files, run git, print or exit.
 
@@ -111,12 +164,17 @@ quote any part of the lockfile.
 | --- | --- |
 | 0 | Nothing needs a person |
 | 1 | Something does |
-| 2 | Can't compare: no such commit or file, no merge base of `--base` and the new side, several, or a shallow clone that can't tell, a lockfile version other than 3 and 4, or a `dependencies` entry in the new lockfile that matches no package or several. `stale`: such an entry in either lockfile, a version it can't read, no crate of yours in both, several of one name, or one file given twice. Either: a control character or `##[` in a package's name, version or source, which could forge output, a name or version longer than 128 bytes, an answer of more than 4 MB, or an inline table (a `{` outside a quoted string), which cargo never writes and which can crash the parser |
+| 2 | Can't tell, with `--deny-toml`, whatever else was found; or a configuration that cargo-deny would refuse, at the base too, that has more than 1 MB, nests more than 8 deep, or takes more than 20 million steps to compare. Can't compare: no such commit or file, no merge base of `--base` and the new side, several, or a shallow clone that can't tell, a lockfile version other than 3 and 4, or a `dependencies` entry in the new lockfile that matches no package or several. `stale`: such an entry in either lockfile, a version it can't read, no crate of yours in both, several of one name, or one file given twice. Either: a control character or `##[` in a package's name, version or source, which could forge output, a name or version longer than 128 bytes, an answer of more than 4 MB, or an inline table (a `{` outside a quoted string), which cargo never writes and which can crash the parser |
 
 ## Limits
 
-- It doesn't know about advisories, licenses or bans. Keep
-  [cargo-deny](https://embarkstudios.github.io/cargo-deny/) on every dependency change.
+- It doesn't know about advisories or licenses, and about bans and sources only with `--deny-toml`. Keep
+  [cargo-deny](https://embarkstudios.github.io/cargo-deny/) on `main`, and without `--deny-toml` on every dependency change.
+- `--deny-toml` takes everything in the lockfile for built, so it can report a crate that your features and targets never
+  build, and can't see that a skip or an allowed source is of use only to such a crate. A change to `Cargo.toml` that builds
+  such a crate and leaves the lockfile as it is goes unseen. On the 21 of 31 lockfiles of our repositories that cargo-deny
+  could load offline (2026-12-20), with every feature, target and dev-dependency on, it found 7 duplicates of 4 crates that
+  cargo-deny didn't, all of crates that cargo locks and nothing turns on, and missed none.
 - "Locked in 2 versions" doesn't always mean compiled twice: cargo also locks packages that nothing turns on.
   `cargo tree --workspace --all-features --target all -i num-bigint@0.4.8` prints nothing for one that is never built. With
   `cargo tree` on 18 lockfiles of 9 repositories (2026-12-13), 26 of 259 duplicates are never built in two versions

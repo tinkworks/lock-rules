@@ -575,3 +575,65 @@ fn license_is_fsl_everywhere() {
         assert!(!std::path::Path::new(old).exists(), "{old}");
     }
 }
+
+#[test]
+fn judges_the_change_by_a_cargo_deny_configuration() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("deny-toml");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let package = |name: &str, version: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        )
+    };
+    let app = |deps: &str| format!("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [{deps}]\n");
+    let write = |file: &str, text: &str| std::fs::write(root.join(file), text).expect("write");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lock-rules")).args(args).current_dir(&root).output().expect("run lock-rules");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let left = "lock-rules: left to cargo-deny: advisories, licenses\n";
+    let policy =
+        "[bans]\nmultiple-versions = \"deny\"\nmultiple-versions-include-dev = true\ndeny = [{ crate = \"evil\", reason = \"no\" }]\n";
+    git(&root, &["init", "-q"]);
+    write("Cargo.lock", &(app("\"a\"") + &package("a", "1.0.0")));
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+
+    // A new file: it is all this change's, and there is nothing in it the lockfile can't answer.
+    write("deny.toml", policy);
+    assert_eq!(run(&["--deny-toml", "deny.toml"]), (Some(0), String::new(), format!("{left}lock-rules: 0 change(s), 0 problem(s)\n")));
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "two"]);
+
+    write(
+        "Cargo.lock",
+        &(app("\"a 1.0.0\", \"a 2.0.0\", \"evil\"") + &package("a", "1.0.0") + &package("a", "2.0.0") + &package("evil", "1.2.3")),
+    );
+    let found = "+ a 2.0.0 (direct)\n+ evil 1.2.3 (direct)\n\
+                 ? a: now locked in 2 versions, 1.0.0 (direct) and 2.0.0 (direct)\n\
+                 ! banned: crate 'evil = 1.2.3' is explicitly banned (no)\n\
+                 ! duplicate: found 2 duplicate entries for crate 'a': 1.0.0 and 2.0.0\n";
+    let summary = "lock-rules: 2 change(s), 2 problem(s), 1 warning(s)\n";
+    assert_eq!(run(&["--deny-toml", "deny.toml"]), (Some(1), found.into(), format!("{left}{summary}")));
+    git(&root, &["commit", "-qam", "three"]);
+    assert_eq!(run(&["--deny-toml", "deny.toml", "--base", "HEAD^", "--head", "HEAD"]).1, found, "both files from commits");
+    assert_eq!(run(&["--deny-toml", "deny.toml"]).0, Some(0), "what was there before isn't this change's");
+
+    write(
+        "deny.toml",
+        &policy.replace("multiple-versions-include-dev = true\n", "skip = [\"a@1\", \"b\"]\nfeatures = [{ crate = \"a\" }]\n"),
+    );
+    let (code, out, err) = run(&["--deny-toml", "deny.toml"]);
+    assert_eq!(code, Some(2), "what it can't tell is no success");
+    assert_eq!(
+        out,
+        "! unmatched-skip: skipped crate 'b' was not encountered\n\
+         ! can't tell: deny.toml sets bans.features, which the lockfile doesn't answer\n"
+    );
+    assert_eq!(err, format!("{left}lock-rules: 0 change(s), 1 problem(s), 1 it can't tell\n"));
+
+    write("deny.toml", "[bans]\ndenny = []\n");
+    assert_eq!(run(&["--deny-toml", "deny.toml"]).0, Some(2), "a key cargo-deny doesn't know");
+    assert_eq!(run(&["--deny-toml", "missing.toml"]).0, Some(2));
+}
