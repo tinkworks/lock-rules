@@ -89,7 +89,7 @@ jobs:
           fetch-depth: 2 # a pull request's merge commit and its base
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2
       - if: ${{ !inputs.test }}
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
@@ -98,6 +98,11 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+      # The rules of `--deny-toml` against cargo-deny itself. Its version is the one src/deny.rs names.
+      - if: ${{ !inputs.test }}
+        run: cargo nextest run --locked --cargo-profile ci --profile ci --run-ignored only
+        env:
+          CARGO_DENY_CASES: all
       # The example in the docs, and the library as its users get it: without `cli`.
       - if: ${{ !inputs.test }}
         run: cargo test --doc --locked --no-default-features --profile ci

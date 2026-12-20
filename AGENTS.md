@@ -7,11 +7,16 @@ Shows what a change did to Cargo.lock, and fails on the parts that need a person
 - `src/lib.rs`: the public API, for tools that call this crate. Text in, answer out: no git, files or printing.
 - `src/diff.rs`: parses lockfiles and compares them.
 - `src/stale.rs`: finds where a second workspace's lockfile is out of step with the first.
+- `src/deny.rs`: judges a change by a cargo-deny configuration. `src/deny/config.rs` reads the `deny.toml`, `src/deny/source.rs`
+  compares URLs. `tests/cargo_deny.rs` holds it against cargo-deny. A new cargo-deny version in `ci.yml` (two places) can change
+  the rules: read its changelog, then change the version named in that test, `src/deny.rs` and the README, and run the test.
 - `src/main.rs`: the command, a user of the library, and all that clap and anyhow are for. Finds the merge base and
   reads lockfiles from commits with git, in two processes side by side, since starting git is most of the run time.
+- `src/manifests.rs`: a module of the command. Proves that no manifest changed, for `--deny-toml`: what isn't proven is a change.
 
 It reports only what the change did. A problem that was there before isn't this change's fault, and belongs to a
-check that runs on main. Don't grow into cargo-deny: no advisories, licenses or network.
+check that runs on main. Don't grow into cargo-deny: no advisories, licenses or network, and what the lockfile can't answer
+is a "can't tell", never a pass: that includes whether a crate that was locked before already counted.
 
 ## Rules
 
@@ -33,6 +38,7 @@ check that runs on main. Don't grow into cargo-deny: no advisories, licenses or 
 
 ```bash
 cargo fmt --check && cargo lint && cargo t
+cargo t --run-ignored only   # against cargo-deny 0.22.2, which has to be installed; CARGO_DENY_CASES=all for CI's 800 cases
 ```
 
 CI also runs the example in the library's docs (`cargo test --doc`), `cargo semver-checks` on a version that isn't

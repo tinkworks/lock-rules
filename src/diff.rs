@@ -138,7 +138,7 @@ impl Lock {
     }
 
     /// For each package, the packages that depend on it.
-    fn dependents(&self) -> Result<Vec<Vec<usize>>, Error> {
+    pub(crate) fn dependents(&self) -> Result<Vec<Vec<usize>>, Error> {
         let mut found = vec![Vec::new(); self.packages.len()];
         for (i, deps) in self.dependencies()?.into_iter().enumerate() {
             for j in deps {
@@ -207,7 +207,7 @@ impl Lock {
 }
 
 /// Sorted names, cut after three to `and N more`.
-fn cut(names: &[&str]) -> String {
+pub(crate) fn cut(names: &[&str]) -> String {
     match names {
         [a, b, c, rest @ ..] if !rest.is_empty() => format!("{a}, {b}, {c} and {} more", rest.len()),
         names => names.join(", "),
@@ -264,7 +264,7 @@ fn no_commit(source: &str) -> &str {
 }
 
 /// A source without its commit: moving a git dependency's `rev` isn't a new source.
-fn origin(source: &str) -> &str {
+pub(crate) fn origin(source: &str) -> &str {
     source.split(['?', '#']).next().unwrap_or(source)
 }
 

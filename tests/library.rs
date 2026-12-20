@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use lock_rules::{Kind, Lock, compare, stale};
+use lock_rules::{Deny, Kind, Lock, Manifests, compare, deny, stale};
 
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -54,4 +54,17 @@ fn what_cannot_be_judged_is_an_error_that_a_caller_can_pass_on() {
     let reason = "\"b\", a dependency of app 0.1.0, matches 0 packages";
     assert_eq!(compare(&dangling, &dangling, &[], &[]).unwrap_err().to_string(), reason);
     assert_eq!(stale(&dangling, &dangling, "x").unwrap_err().to_string(), reason);
+}
+
+#[test]
+fn a_change_is_judged_by_a_cargo_deny_configuration() {
+    let (old, new) = (lock("0.1.0", &[("1.0.0", "x")]), lock("0.1.0", &[("1.0.0", "x"), ("2.0.0", "z")]));
+    let policy = Deny::parse("[bans]\nmultiple-versions = \"deny\"\ndeny = [\"a@2\"]").unwrap();
+    let found = deny(&old, Some(&policy), &new, &policy, Manifests::Same).unwrap();
+    assert_eq!(found.problems, ["banned: crate 'a = 2.0.0' is explicitly banned"]);
+    let [unsure] = &found.unsure[..] else { panic!("{found:?}") };
+    assert!(unsure.starts_with("duplicate: found 2 duplicate entries for crate 'a': 1.0.0 and 2.0.0; can't tell: "), "{unsure}");
+    assert_eq!(found.left, ["advisories", "licenses"]);
+    assert_eq!(policy.left(), found.left);
+    assert!(Deny::parse("[bans]\nskpi = []").is_err());
 }

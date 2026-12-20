@@ -2,10 +2,13 @@
 
 [[forbid]]
 id = "pure"
-why = "only src/main.rs reads files, runs git or looks at the environment; pass the text in"
+why = "only the command (src/main.rs, src/manifests.rs) reads files, runs git or looks at the environment; pass the text in"
 files = ["src/**/*.rs"]
 pattern = '\b(fs|process|env)\s*(::|[,;}])|\b(Command|File)::'   # a path, or a name in a `use` list
-allow = [{ files = "src/main.rs", why = "the one place that does" }]
+allow = [
+    { files = "src/main.rs", why = "the command" },
+    { files = "src/manifests.rs", why = "a module of the command, not of the library" },
+]
 
 [[forbid]]
 id = "network"

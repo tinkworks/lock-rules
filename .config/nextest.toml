@@ -2,6 +2,11 @@
 slow-timeout = { period = "10s", terminate-after = 3 }
 leak-timeout = { period = "500ms", result = "fail" }
 
+# With CARGO_DENY_CASES=all these start cargo-deny 1,400 times.
+[[profile.default.overrides]]
+filter = "binary(cargo_deny)"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [profile.ci]
 fail-fast = false
 # No retries: a retry hides a real bug.
