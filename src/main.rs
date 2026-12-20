@@ -6,7 +6,7 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use lock_rules::{Denied, Deny, Kind, Lock, compare, deny, stale};
+use lock_rules::{Denied, Deny, Kind, Lock, Manifests, compare, deny, stale};
 
 #[derive(Parser)]
 #[command(
@@ -31,7 +31,8 @@ struct Cli {
     #[arg(long, default_value = "Cargo.lock")]
     lock: Vec<PathBuf>,
     /// A cargo-deny configuration, relative to the current directory: report what the change does that its bans, skips and
-    /// sources forbid. Another version and a new source are then warnings, since it decides about them.
+    /// sources forbid, or that only cargo-deny can tell. Another version and a new source are then warnings, since it decides
+    /// about them.
     #[arg(long, value_name = "PATH")]
     deny_toml: Option<PathBuf>,
     /// Accept another version of this crate (repeatable).
@@ -122,8 +123,8 @@ fn check_stale(lock: &Path, with: &Path, github: bool) -> anyhow::Result<ExitCod
     Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// The configuration at the base, if it was there, and now.
-type Policies = (Option<Deny>, Deny);
+/// The configuration at the base, if it was there, and now, and whether a manifest changed.
+type Policies = (Option<Deny>, Deny, Manifests);
 
 fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     // Started first, so that it's ready when the merge base is known: most of git's time here is starting.
@@ -132,15 +133,17 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     let files = files.spawn().context("start git")?;
     let (start, head) = merge_base(&cli.base, cli.head.as_deref())?;
     let sides = if cli.head.is_some() { vec![&start, &head] } else { vec![&start] };
+    // Beside the other one, like everything git is asked here.
+    let manifests = cli.deny_toml.as_ref().map(|_| manifests(&start, cli.head.as_ref().map(|_| head.as_str()))).transpose()?;
     let paths: Vec<&PathBuf> = cli.deny_toml.iter().chain(&cli.lock).collect();
     let files = said_about(files, &sides, &paths)?;
     let mut files = &files[..];
     let mut worst = 0;
-    let policies = match &cli.deny_toml {
-        Some(path) => Some(policies(cli, path, &mut files, &start, &head)?),
-        None => None,
+    let policies = match (&cli.deny_toml, manifests) {
+        (Some(path), Some(manifests)) => Some(policies(cli, path, &mut files, &start, &head, manifests)?),
+        _ => None,
     };
-    if let Some((_, now)) = &policies {
+    if let Some((_, now, _)) = &policies {
         eprintln!("lock-rules: left to cargo-deny: {}", now.left().join(", "));
     }
     for lock in &cli.lock {
@@ -169,12 +172,26 @@ fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Re
     }
 }
 
-fn policies(cli: &Cli, path: &Path, files: &mut &[u8], start: &str, head: &str) -> anyhow::Result<Policies> {
+/// Asks git whether a `Cargo.toml` differs between two commits, or between one and the files on disk. A new one that git
+/// doesn't track isn't seen here, but its crate is new in the lockfile.
+fn manifests(start: &str, head: Option<&str>) -> anyhow::Result<Child> {
+    let mut diff = Command::new("git");
+    diff.args(["diff", "--quiet", "--no-ext-diff", "--no-textconv", start]).args(head).args(["--", ":(top,glob)**/Cargo.toml"]);
+    diff.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("start git")
+}
+
+fn policies(cli: &Cli, path: &Path, files: &mut &[u8], start: &str, head: &str, manifests: Child) -> anyhow::Result<Policies> {
+    let diff = manifests.wait_with_output()?;
+    let manifests = match diff.status.code() {
+        Some(0) => Manifests::Same,
+        Some(1) => Manifests::Changed,
+        _ => bail!("git diff: {}", String::from_utf8_lossy(&diff.stderr).trim()),
+    };
     let old = next_file(files, start, path)?;
     let new = new_side(cli, files, head, path)?;
     let old = old.map(|text| Deny::parse(&text)).transpose();
     let old = old.with_context(|| format!("{} at {start}, the merge base with {}", path.display(), cli.base))?;
-    Ok((old, Deny::parse(&new).with_context(|| format!("{}", path.display()))?))
+    Ok((old, Deny::parse(&new).with_context(|| format!("{}", path.display()))?, manifests))
 }
 
 /// Prints what changed in one lockfile, and gives its exit code.
@@ -182,10 +199,10 @@ fn judge(cli: &Cli, lock: &Path, old: anyhow::Result<Lock>, new: anyhow::Result<
     let (new, old) = (new?, old?);
     let mut warn: Vec<Kind> = cli.warn.iter().map(|&kind| kind.into()).collect();
     let mut denied = Denied::default();
-    if let Some((before, now)) = policies {
+    if let Some((before, now, manifests)) = policies {
         // These two are the configuration's to judge, by its own exceptions.
         warn.extend([Kind::Duplicate, Kind::Source]);
-        denied = deny(&old, before.as_ref(), &new, now).with_context(|| format!("{}", lock.display()))?;
+        denied = deny(&old, before.as_ref(), &new, now, *manifests).with_context(|| format!("{}", lock.display()))?;
     }
     let mut report = compare(&old, &new, &cli.allow_duplicate, &warn).with_context(|| format!("{}", lock.display()))?;
     report.warnings.append(&mut denied.warnings);

@@ -1,7 +1,8 @@
 //! Holds `--deny-toml`'s rules against cargo-deny itself, on generated graphs and configurations.
 //!
-//! A graph is written twice: as a `Cargo.lock` for this crate, and as the output of `cargo metadata` with every feature and
-//! target on for cargo-deny, which then needs no registry. The generator is a few lines here, not a library: tear is a git
+//! A graph is written twice: as a `Cargo.lock` for this crate, and as the output of `cargo metadata` for cargo-deny, which then
+//! needs no registry. One test judges a whole lockfile. The other judges changes, where crates are locked that don't count,
+//! for another target, a feature that is off or development only, and may start to. The generator is a few lines here, not a library: tear is a git
 //! dependency, which `deny.toml` doesn't allow, and all that is needed is the same cases on every run and the number of the
 //! one that failed.
 
@@ -10,7 +11,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
-use lock_rules::{Denied, Deny, Lock, deny};
+use lock_rules::{Denied, Deny, Lock, Manifests, deny};
 
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -41,13 +42,27 @@ impl Random {
     }
 }
 
+/// How a crate needs another. All of it is in the manifest, and none of it in the lockfile.
+#[derive(Clone, Copy, Default, PartialEq)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a key of the manifest, and they combine freely")]
+struct Need {
+    dev: bool,
+    windows: bool,
+    /// Behind the feature `f` of the crate that has the need.
+    optional: bool,
+    /// Turns on the feature `f` of the crate that is needed.
+    wants: bool,
+    /// Asks for version `*`.
+    star: bool,
+}
+
+#[derive(Clone)]
 struct Crate {
     name: &'static str,
     version: &'static str,
     /// `None` for a member of the workspace.
     source: Option<String>,
-    /// Each with whether it is for development only.
-    needs: BTreeMap<usize, bool>,
+    needs: BTreeMap<usize, Need>,
     unpublished: bool,
 }
 
@@ -81,19 +96,38 @@ fn graph(random: &mut Random) -> Vec<Crate> {
         for _ in 0..=random.below(3) {
             let parent = random.below(i);
             let dev = parent < members && random.one_in(4);
-            let old = crates[parent].needs.get(&i).copied().unwrap_or(true);
-            crates[parent].needs.insert(i, dev && old);
+            let old = crates[parent].needs.get(&i).is_none_or(|need| need.dev);
+            crates[parent].needs.insert(i, Need { dev: dev && old, ..Need::default() });
         }
     }
     if members == 2 && random.one_in(2) {
-        crates[0].needs.insert(1, false);
+        crates[0].needs.insert(1, Need::default());
     }
     crates
 }
 
+/// The crates that are reached, over every need or only over those that cargo resolves, and those whose feature `f` is on.
+fn reached(crates: &[Crate], all: bool) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let mut reached: BTreeSet<usize> = (0..crates.len()).filter(|&i| crates[i].source.is_none()).collect();
+    let mut on = BTreeSet::new();
+    loop {
+        let before = (reached.len(), on.len());
+        for p in reached.clone() {
+            let every = all || on.contains(&p);
+            for (&i, need) in crates[p].needs.iter().filter(|(_, need)| every || !need.optional) {
+                reached.insert(i);
+                on.extend(need.wants.then_some(i));
+            }
+        }
+        if before == (reached.len(), on.len()) {
+            return (reached, on);
+        }
+    }
+}
+
 fn lockfile(crates: &[Crate]) -> String {
     let mut text = "version = 4\n".to_owned();
-    for c in crates {
+    for c in reached(crates, true).0.into_iter().map(|i| &crates[i]) {
         let entry = |&i: &usize| {
             let Crate { name, version, source, .. } = &crates[i];
             let source = source.as_ref().map_or(String::new(), |s| format!(" ({})", s.split('#').next().unwrap()));
@@ -115,34 +149,45 @@ fn metadata(crates: &[Crate], root: &str) -> String {
         None => format!("path+file://{root}/{0}#{0}@{1}", c.name, c.version),
     };
     let (mut packages, mut nodes) = (Vec::new(), Vec::new());
-    for c in crates {
+    let (built, on) = reached(crates, false);
+    for (i, c) in built.iter().map(|&i| (i, &crates[i])) {
+        let featured = on.contains(&i);
         let quoted = |text: &Option<String>| text.as_ref().map_or("null".into(), |text| format!("{text:?}"));
         let kind = |dev: bool| if dev { "\"dev\"" } else { "null" };
-        let dependency = |(&i, &dev): (&usize, &bool)| {
+        let target = |need: &Need| if need.windows { "\"cfg(windows)\"" } else { "null" };
+        let feature = |on: bool| if on { "\"f\"" } else { "" };
+        let dependency = |(&i, need): (&usize, &Need)| {
             let Crate { name, version, source, .. } = &crates[i];
             format!(
-                r#"{{"name":"{name}","source":{},"req":"={version}","kind":{},"rename":"r{i}","optional":false,"uses_default_features":true,"features":[],"target":null,"registry":null}}"#,
+                r#"{{"name":"{name}","source":{},"req":"{}","kind":{},"rename":"r{i}","optional":{},"uses_default_features":true,"features":[{}],"target":{},"registry":null}}"#,
                 quoted(&source.as_ref().map(|s| s.split('#').next().unwrap().to_owned())),
-                kind(dev),
+                if need.star { "*".into() } else { format!("={version}") },
+                kind(need.dev),
+                need.optional,
+                feature(need.wants),
+                target(need),
             )
         };
         let dependencies: Vec<String> = c.needs.iter().map(dependency).collect();
         packages.push(format!(
-            r#"{{"name":"{}","version":"{}","id":"{}","source":{},"dependencies":[{}],"targets":[],"features":{{}},"manifest_path":"{root}/{}/Cargo.toml","publish":{},"authors":[],"categories":[],"keywords":[],"edition":"2021","license":null,"license_file":null,"description":null,"metadata":null,"readme":null,"repository":null,"homepage":null,"documentation":null,"links":null,"default_run":null,"rust_version":null}}"#,
+            r#"{{"name":"{}","version":"{}","id":"{}","source":{},"dependencies":[{}],"targets":[],"features":{{"f":[{}]}},"manifest_path":"{root}/{}/Cargo.toml","publish":{},"authors":[],"categories":[],"keywords":[],"edition":"2021","license":null,"license_file":null,"description":null,"metadata":null,"readme":null,"repository":null,"homepage":null,"documentation":null,"links":null,"default_run":null,"rust_version":null}}"#,
             c.name,
             c.version,
             id(c),
             quoted(&c.source),
             dependencies.join(","),
+            c.needs.iter().filter(|(_, need)| need.optional).map(|(i, _)| format!("\"dep:r{i}\"")).collect::<Vec<_>>().join(","),
             c.name,
             if c.unpublished { "[]" } else { "null" },
         ));
-        let ids: Vec<String> = c.needs.keys().map(|&i| format!("\"{}\"", id(&crates[i]))).collect();
-        let dependency = |(&i, &dev): (&usize, &bool)| {
-            format!(r#"{{"name":"r{i}","pkg":"{}","dep_kinds":[{{"kind":{},"target":null}}]}}"#, id(&crates[i]), kind(dev))
+        let resolved = || c.needs.iter().filter(|(_, need)| featured || !need.optional);
+        let ids: Vec<String> = resolved().map(|(&i, _)| format!("\"{}\"", id(&crates[i]))).collect();
+        let dependency = |(&i, need): (&usize, &Need)| {
+            let (pkg, kind, target) = (id(&crates[i]), kind(need.dev), target(need));
+            format!(r#"{{"name":"r{i}","pkg":"{pkg}","dep_kinds":[{{"kind":{kind},"target":{target}}}]}}"#)
         };
-        let needs: Vec<String> = c.needs.iter().map(dependency).collect();
-        nodes.push(format!(r#"{{"id":"{}","dependencies":[{}],"deps":[{}],"features":[]}}"#, id(c), ids.join(","), needs.join(",")));
+        let (ids, needs) = (ids.join(","), resolved().map(dependency).collect::<Vec<_>>().join(","));
+        nodes.push(format!(r#"{{"id":"{}","dependencies":[{ids}],"deps":[{needs}],"features":[{}]}}"#, id(c), feature(featured)));
     }
     let members: Vec<String> = crates.iter().filter(|c| c.source.is_none()).map(|c| format!("\"{}\"", id(c))).collect();
     let members = members.join(",");
@@ -151,6 +196,30 @@ fn metadata(crates: &[Crate], root: &str) -> String {
         packages.join(","),
         nodes.join(",")
     )
+}
+
+/// The `Cargo.toml` of one of our own crates.
+fn manifest(crates: &[Crate], c: &Crate) -> String {
+    let mut text =
+        format!("[package]\nname = '{}'\nversion = '{}'\nedition = '2021'\n\n[workspace]\n\n[features]\nf = []\n", c.name, c.version);
+    for (i, need) in &c.needs {
+        let Crate { name, version, source, .. } = &crates[*i];
+        let place = match source.as_deref().map(|source| source.split(['?', '#']).next().unwrap()) {
+            None => format!("path = '../{name}', "),
+            Some(source) => source.strip_prefix("git+").map_or(String::new(), |url| format!("git = '{url}', ")),
+        };
+        let target = if need.windows { "target.'cfg(windows)'." } else { "" };
+        let kind = if need.dev { "dev-dependencies" } else { "dependencies" };
+        let version = if need.star { "*".into() } else { format!("={version}") };
+        let optional = need.optional;
+        writeln!(
+            text,
+            "[{target}{kind}.r{i}]\npackage = '{name}'\n{}version = '{version}'\noptional = {optional}",
+            place.replace(", ", "\n")
+        )
+        .unwrap();
+    }
+    text
 }
 
 /// A configuration, and whether it counts what only development needs among the duplicates.
@@ -255,6 +324,7 @@ fn said(line: &str) -> Option<(String, bool)> {
         "source-not-allowed" | "git-source-underspecified" => format!(": {} (", span.split(['?', '#']).next()?),
         "unmatched-source" | "unmatched-organization" => format!(": {span}"),
         "unmatched-wrapper" | "unused-wrapper" => return None,
+        "wildcard" => " ".into(),
         other => panic!("cargo-deny says {other}: {line}"),
     };
     // These only warn in cargo-deny, and fail here.
@@ -266,6 +336,9 @@ fn cargo_deny(root: &Path, crates: &[Crate], configuration: &str) -> Option<BTre
     let file = |name: &str| root.join(name).display().to_string();
     std::fs::write(file("metadata.json"), metadata(crates, &file(""))).expect("write");
     std::fs::write(file("deny.toml"), configuration).expect("write");
+    for c in crates.iter().filter(|c| c.source.is_none()) {
+        std::fs::write(root.join(c.name).join("Cargo.toml"), manifest(crates, c)).expect("write");
+    }
     let out = Command::new("cargo-deny")
         .args(["--format", "json", "--offline", "--workspace", "--metadata-path", &file("metadata.json")])
         .args(["--manifest-path", &file("app/Cargo.toml"), "--config", &file("deny.toml"), "check", "bans", "sources"])
@@ -280,6 +353,23 @@ fn cargo_deny(root: &Path, crates: &[Crate], configuration: &str) -> Option<BTre
     Some(out.lines().filter(|line| line.contains(r#""type":"diagnostic""#) && line.contains("\"code\":")).filter_map(said).collect())
 }
 
+/// Whether a line here says what a line of cargo-deny starts with.
+fn same(line: &str, start: &str) -> bool {
+    line.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ';']) || start.ends_with('('))
+}
+
+/// The crate and the number of versions of a duplicate.
+fn duplicate(line: &str) -> Option<(&str, usize)> {
+    let (count, rest) = line.strip_prefix("duplicate: found ")?.split_once(" duplicate entries for crate ")?;
+    Some((rest.split(':').next()?, count.parse().ok()?))
+}
+
+/// Whether a line here is about the same duplicate, and says it can't tell.
+fn doubted(line: &str, start: &str) -> bool {
+    let name = |line| duplicate(line).map(|(name, _)| name);
+    line.contains("; can't tell: ") && name(line).is_some() && name(line) == name(start)
+}
+
 /// Compares one case, and adds the codes that both found to `agreed`.
 fn compare(root: &Path, case: u64, agreed: &mut BTreeSet<String>) {
     let mut random = Random(case);
@@ -289,18 +379,16 @@ fn compare(root: &Path, case: u64, agreed: &mut BTreeSet<String>) {
     let about = format!("case {case}\n{configuration}\n{lock}");
 
     let theirs = cargo_deny(root, &crates, &configuration);
-    let ours = Deny::parse(&configuration).and_then(|is| deny(&Lock::parse("version = 4")?, None, &Lock::parse(&lock)?, &is));
+    let ours =
+        Deny::parse(&configuration).and_then(|is| deny(&Lock::parse("version = 4")?, None, &Lock::parse(&lock)?, &is, Manifests::Same));
     let (theirs, ours) = match (theirs, ours) {
         (Some(theirs), Ok(ours)) => (theirs, ours),
         (None, Err(_)) => return,
         (theirs, ours) => panic!("only one refuses: {theirs:?} {ours:?}\n{about}"),
     };
-    let same = |line: &str, start: &str| {
-        line.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ';']) || start.ends_with('('))
-    };
     // cargo-deny's graph can be smaller than the lockfile. Then an entry that looks used here can be of no use there, and a
     // skip that is of no use here can be so there for the other reason.
-    let smaller = configuration.contains("graph.") || (!include_dev && crates.iter().any(|c| c.needs.values().any(|&dev| dev)));
+    let smaller = configuration.contains("graph.") || (!include_dev && crates.iter().any(|c| c.needs.values().any(|need| need.dev)));
     let skip = |line: &str| line.split('\'').nth(1).filter(|_| line.contains("-skip: ")).map(str::to_owned);
     let unused = |start: &str| start.starts_with("unmatched-") || start.starts_with("unnecessary-");
 
@@ -314,37 +402,163 @@ fn compare(root: &Path, case: u64, agreed: &mut BTreeSet<String>) {
     }
     let all: Vec<&String> = ours.problems.iter().chain(&ours.warnings).chain(&ours.unsure).collect();
     for (start, _) in &theirs {
-        let named = |line: &str| line.split_once("entries for crate ").map(|(_, rest)| rest.split(':').next().unwrap().to_owned());
-        let doubted = |line: &&&String| line.contains("; can't tell: ") && named(line).is_some() && named(line) == named(start);
-        let found = all.iter().any(|line| same(line, start)) || all.iter().any(|line| doubted(&line));
+        let found = all.iter().any(|line| same(line, start) || doubted(line, start));
         assert!(found || (smaller && unused(start)), "only in cargo-deny: {start}\nhere: {ours:#?}\n{about}");
     }
+}
+
+/// A change: the crates before and after it. They are one list, so that a published crate is the same on both sides.
+fn change(random: &mut Random) -> (Vec<Crate>, Vec<Crate>) {
+    let mut old = graph(random);
+    let members = old.iter().filter(|c| c.source.is_none()).count();
+    let any = |random: &mut Random, dev: bool| Need {
+        dev,
+        windows: random.one_in(4),
+        optional: !dev && random.one_in(4),
+        wants: random.one_in(3),
+        star: random.one_in(20),
+    };
+    for (p, c) in old.iter_mut().enumerate() {
+        for need in c.needs.values_mut() {
+            *need = Need { star: p < members && random.one_in(20), ..any(random, need.dev) };
+        }
+        // Else everything is locked from the start.
+        c.needs.retain(|_, _| p >= members || !random.one_in(3));
+    }
+    let mut new = old.clone();
+    // Half of them leave the manifests as they are.
+    for _ in 0..random.below(6).saturating_sub(2) {
+        let (p, i) = (random.below(members), random.below(new.len()));
+        let dev = random.one_in(3);
+        if i >= members {
+            let need = any(random, dev);
+            new[p].needs.insert(i, need);
+        }
+        if random.one_in(4) {
+            let gone = random.below(new.len());
+            new[p].needs.remove(&gone);
+        }
+    }
+    // Another version of what a crate needs, as `cargo update` gives.
+    for _ in 0..random.below(8) {
+        let (p, to) = (random.below(new.len()), random.below(new.len()));
+        let from = new[p].needs.keys().copied().find(|&i| i != to && new[i].name == new[to].name);
+        if let Some(from) = from.filter(|_| to > p && !new[p].needs.contains_key(&to)) {
+            let need = new[p].needs.remove(&from).unwrap();
+            new[p].needs.insert(to, need);
+        }
+    }
+    (old, new)
+}
+
+/// Two configurations, more often than not the same.
+fn configurations(random: &mut Random) -> (String, String) {
+    let mut old = configuration(random).0;
+    if random.one_in(3) {
+        // What a skip-tree covers shows only where a duplicate is an error and few other settings apply.
+        let other = |line: &&str| !["bans.multiple", "bans.skip", "graph."].iter().any(|key| line.starts_with(key));
+        old = old.lines().filter(other).flat_map(|line| [line, "\n"]).collect();
+        let tree = random.pick(&["'a'", "'b'", "'c'", "'a-b'", "{ crate = 'b', depth = 2 }", "{ crate = 'a', depth = 3 }"]);
+        writeln!(old, "bans.multiple-versions = 'deny'\nbans.multiple-versions-include-dev = true\nbans.skip-tree = [{tree}]").unwrap();
+    }
+    if random.one_in(2) {
+        old += "graph.targets = ['x86_64-unknown-linux-gnu']\n";
+    }
+    if random.one_in(4) {
+        old += "bans.wildcards = 'deny'\n";
+    }
+    let mut less: Vec<&str> = old.lines().collect();
+    less.remove(random.below(less.len()));
+    let less = less.join("\n");
+    match random.below(8) {
+        0 => (old, less),
+        1 => (less, old),
+        2 => (old, configuration(random).0),
+        _ => (old.clone(), old),
+    }
+}
+
+/// What cargo-deny fails on after a change and not before it, and what of that goes unsaid here.
+fn unsaid(root: &Path, case: u64) -> (BTreeSet<String>, Option<String>) {
+    let mut random = Random(case);
+    let ((old, new), (was, is)) = (change(&mut random), configurations(&mut random));
+    let (Some(before), Some(after)) = (cargo_deny(root, &old, &was), cargo_deny(root, &new, &is)) else { return Default::default() };
+    let wanted = |crates: &[Crate]| -> Vec<Vec<(&str, Need)>> {
+        let own = crates.iter().filter(|c| c.source.is_none());
+        own.map(|c| c.needs.iter().map(|(&i, need)| (crates[i].name, *need)).collect()).collect()
+    };
+    let manifests = if wanted(&old) == wanted(&new) { Manifests::Same } else { Manifests::Changed };
+    let locks = (lockfile(&old), lockfile(&new));
+    let parse = |lock: &str, deny: &str| (Lock::parse(lock).unwrap(), Deny::parse(deny).unwrap());
+    let ((old, old_deny), (new, new_deny)) = (parse(&locks.0, &was), parse(&locks.1, &is));
+    let ours = deny(&old, Some(&old_deny), &new, &new_deny, manifests).unwrap();
+
+    // Not what is expected, which the setting says: a source that was too vague before is no more so now.
+    let wrong =
+        |start: &str| start.split_once(", expected ").map_or(start.to_owned(), |(_, rest)| rest.split_once(", but ").unwrap().1.into());
+    let more = |start: &String| {
+        let Some((name, count)) = duplicate(start) else {
+            return !before.iter().any(|(was, error)| *error && wrong(was) == wrong(start));
+        };
+        !before.iter().any(|(start, error)| *error && duplicate(start).is_some_and(|(was, n)| was == name && n >= count))
+    };
+    // cargo-deny only warns about a skip.
+    let found: BTreeSet<&String> =
+        after.iter().filter(|(start, error)| *error && !start.contains("-skip") && more(start)).map(|(start, _)| start).collect();
+    let about = |line: &str, start: &str| match duplicate(start) {
+        // The lockfile can hold more of its versions than count.
+        Some((name, _)) => duplicate(line).is_some_and(|(is, _)| is == name),
+        None => same(line, start) || start.starts_with("wildcard: ") && line.contains("bans.wildcards"),
+    };
+    let said = |start: &str| ours.problems.iter().chain(&ours.unsure).any(|line| about(line, start));
+    let missed: Vec<&&String> = found.iter().filter(|start| !said(start)).collect();
+    let missed = (!missed.is_empty()).then(|| {
+        format!("case {case}, {manifests:?}: {missed:#?}\nhere: {ours:#?}\n--- before\n{was}{}\n--- after\n{is}{}", locks.0, locks.1)
+    });
+    (found.iter().map(|start| start.split(':').next().unwrap().to_owned()).collect(), missed)
+}
+
+/// Whether to run every case, as CI does. Each starts cargo-deny once or twice, and so many short processes slow a desktop down.
+fn every_case() -> bool {
+    std::env::var("CARGO_DENY_CASES").is_ok_and(|cases| cases == "all")
+}
+
+/// Runs the first `cases` and those in `named`, each with its number and a folder that no other uses at the time.
+fn on_threads<T: Send>(name: &str, cases: u64, named: &[u64], run: impl Fn(&Path, u64) -> T + Sync) -> Vec<T> {
+    // For each of the two tests.
+    const THREADS: usize = 2;
+    let cases: Vec<u64> = (0..cases).chain(named.iter().copied()).collect();
+    let start = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&start);
+    let run = |thread: usize| {
+        let root = start.join(thread.to_string());
+        for member in ["app", "lib"] {
+            std::fs::create_dir_all(root.join(member).join("src")).expect("mkdir");
+            std::fs::write(root.join(member).join("src/lib.rs"), "").expect("write");
+        }
+        cases.iter().skip(thread).step_by(THREADS).map(|&case| run(&root, case)).collect::<Vec<T>>()
+    };
+    let run = &run;
+    let found = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS).map(|thread| scope.spawn(move || run(thread))).collect();
+        threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+    });
+    std::fs::remove_dir_all(&start).expect("clean up");
+    found
 }
 
 #[test]
 #[ignore = "needs cargo-deny; CI runs it with --run-ignored only"]
 fn every_finding_is_one_cargo_deny_makes_and_none_of_its_own_is_missing() {
-    const CASES: u64 = 200;
-    const THREADS: u64 = 8;
-    let start = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-deny");
-    let _ = std::fs::remove_dir_all(&start);
-    let run = |thread: u64| {
-        let root = start.join(thread.to_string());
-        for member in ["app", "lib"] {
-            std::fs::create_dir_all(root.join(member).join("src")).expect("mkdir");
-            std::fs::write(root.join(member).join("src/lib.rs"), "").expect("write");
-            let manifest = format!("[package]\nname = '{member}'\nversion = '0.1.0'\nedition = '2021'\n\n[workspace]\n");
-            std::fs::write(root.join(member).join("Cargo.toml"), manifest).expect("write");
-        }
+    let agreed = on_threads("cargo-deny", if every_case() { 200 } else { 40 }, &[], |root, case| {
         let mut agreed = BTreeSet::new();
-        (thread..CASES).step_by(THREADS.try_into().unwrap()).for_each(|case| compare(&root, case, &mut agreed));
+        compare(root, case, &mut agreed);
         agreed
-    };
-    let agreed: BTreeSet<String> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..THREADS).map(|thread| scope.spawn(move || run(thread))).collect();
-        threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
     });
-    std::fs::remove_dir_all(&start).expect("clean up");
+    let agreed: BTreeSet<String> = agreed.into_iter().flatten().collect();
+    if !every_case() {
+        return;
+    }
     // Else the cases are too tame to show anything.
     let all = [
         "banned",
@@ -361,12 +575,37 @@ fn every_finding_is_one_cargo_deny_makes_and_none_of_its_own_is_missing() {
 }
 
 #[test]
+#[ignore = "needs cargo-deny; CI runs it with --run-ignored only"]
+fn what_a_change_makes_cargo_deny_fail_on_is_never_passed_in_silence() {
+    // Two versions of a crate traded places.
+    const NAMED: &[u64] = &[14155];
+    let (found, missed): (Vec<_>, Vec<_>) =
+        on_threads("cargo-deny-changes", if every_case() { 600 } else { 110 }, NAMED, unsaid).into_iter().unzip();
+    let missed: Vec<String> = missed.into_iter().flatten().collect();
+    assert!(missed.is_empty(), "{} cases, such as {}", missed.len(), missed[0]);
+    if !every_case() {
+        return;
+    }
+    let found: BTreeSet<String> = found.into_iter().flatten().collect();
+    let all = [
+        "banned",
+        "duplicate",
+        "git-source-underspecified",
+        "source-not-allowed",
+        "unmatched-organization",
+        "unmatched-source",
+        "wildcard",
+    ];
+    assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), all);
+}
+
+#[test]
 fn what_was_there_before_is_never_reported() {
     for case in 0..2000 {
         let mut random = Random(case);
         let lock = Lock::parse(&lockfile(&graph(&mut random))).unwrap();
         let Ok(is) = Deny::parse(&configuration(&mut random).0) else { continue };
-        let Denied { problems, warnings, unsure, .. } = deny(&lock, Some(&is), &lock, &is).unwrap();
+        let Denied { problems, warnings, unsure, .. } = deny(&lock, Some(&is), &lock, &is, Manifests::Same).unwrap();
         assert_eq!([problems, warnings, unsure].concat(), [""; 0], "case {case}");
     }
 }
@@ -393,7 +632,7 @@ fn broken_text_is_an_error_and_never_a_panic() {
         };
         let (lock, is) = (Lock::parse(&broken(&lock)), Deny::parse(&broken(&configuration)));
         if let (Ok(lock), Ok(is)) = (lock, is) {
-            let _ = deny(&Lock::parse("version = 4").unwrap(), None, &lock, &is);
+            let _ = deny(&Lock::parse("version = 4").unwrap(), None, &lock, &is, Manifests::Changed);
         }
     }
 }

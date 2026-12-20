@@ -15,7 +15,7 @@ Shows what a change did to Cargo.lock, and fails on the parts that need a person
 
 It reports only what the change did. A problem that was there before isn't this change's fault, and belongs to a
 check that runs on main. Don't grow into cargo-deny: no advisories, licenses or network, and what the lockfile can't answer
-is a "can't tell", never a pass.
+is a "can't tell", never a pass: that includes whether a crate that was locked before already counted.
 
 ## Rules
 
@@ -37,7 +37,7 @@ is a "can't tell", never a pass.
 
 ```bash
 cargo fmt --check && cargo lint && cargo t
-cargo t --run-ignored only   # against cargo-deny, which has to be installed
+cargo t --run-ignored only   # against cargo-deny 0.22.2, which has to be installed; CARGO_DENY_CASES=all for CI's 800 cases
 ```
 
 CI also runs the example in the library's docs (`cargo test --doc`), `cargo semver-checks` on a version that isn't

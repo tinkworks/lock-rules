@@ -69,29 +69,47 @@ lock-rules: 1 change(s), 1 problem(s)
 | `bans.multiple-versions`, `bans.skip-tree` | `duplicate`, at its lint level; `unmatched-skip-root` |
 | `bans.skip` | `unmatched-skip` and `unnecessary-skip`. cargo-deny only warns about these two and `unmatched-skip-root`; here they fail |
 | `[sources]` | `source-not-allowed`, `git-source-underspecified`, and `unmatched-source` and `unmatched-organization`, at their lint levels |
-| `graph.exclude`, `exclude-dev`, `exclude-unpublished` | What they leave out isn't reported |
+| `graph.exclude`, `exclude-dev`, `exclude-unpublished` | What they leave out isn't reported. As in cargo-deny 0.22.2, `exclude = ["a"]` means `a` from crates.io and your own `a`, not one from git or another registry |
+| `bans.wildcards = "deny"` | `can't tell`, if the change touches a `Cargo.toml` |
 
 Both files are compared with the base, so only what the change adds counts: a banned version, a skip that is now of no use,
 a repository that isn't allowed, or a duplicate with more uncovered versions than before. If the base has no such file,
 everything is new.
 
-What the lockfile can't answer ends in `can't tell` and a reason, and the exit code is 2: run cargo-deny for the answer.
+cargo-deny looks only at the crates that count. One for another target, for a feature that is off or, among duplicates, for
+development only is locked all the same, and a change can make it count. The lockfile doesn't say which do, so the rule is:
+**what the lockfile can't prove to be the same before and after is a `can't tell`**. It is proven if no `Cargo.toml` (git is
+asked) and nothing in `[graph]` changed, and the crate and everything above it have the same dependents as before, each with
+the same versions of it. So a `cargo update` beside a banned crate that was there before passes. One above it, or an edit of
+any `Cargo.toml`, doesn't.
+
+What can't be told ends in `can't tell` and a reason, and the exit code is 2: run cargo-deny for the answer.
+
+- A ban, a duplicate or a source that was there before, unless it is proven to be the same.
 
 - A new duplicate, unless `multiple-versions-include-dev = true`: cargo-deny doesn't count a version that only
   dev-dependencies need, and the lockfile doesn't say which do.
 - `bans.allow`, `features`, `build`, `allow-build-scripts`, `std-replacements`, `workspace-dependencies` and the two
   `default-features` levels, on every change, if they are on.
 - A change to `[advisories]`, `[licenses]`, wildcards, or the targets and features of `[graph]`.
-- A crate that `exclude-dev` or the like may leave out, a `skip-tree` with a `depth` over 2, a URL with an IP address, capital
+- A duplicate that a `skip-tree` covers only if its crate needs it for your targets and features: one that something else
+  needs too, or that is further down than a `depth` over 2 surely reaches.
+- With `unused-allowed-source = "deny"` or `unused-allowed-org = "deny"`, an entry whose crates may have stopped to count.
+- A crate that `exclude-dev` or the like may leave out, a URL with an IP address, capital
   letters in the host, `%` or another unusual part, and a `file:` repository.
 
 Advisories, licenses and wildcards themselves are never checked, as the line on stderr says: keep cargo-deny on `main` for
-them. A key that cargo-deny doesn't know is an error, except inside the sections that aren't read.
+them. A change that only edits `Cargo.toml` is compared too, so run it on those. A key that cargo-deny doesn't know is an error, except inside the sections that aren't read.
 
-The rules are those of cargo-deny 0.22.2 for a graph with every feature and target. A test holds them against cargo-deny on
-generated graphs (`cargo nextest run --run-ignored only`). In [mek](https://github.com/tinkworks/mek), with 396 packages, the
-check takes 43 ms and `cargo-deny --offline --locked check bans sources` 1.4 s (means of 15 runs, M3 Max under load,
-2026-12-20, `hyperfine -N --warmup 2`).
+The rules are those of cargo-deny 0.22.2 for a graph with every feature and target. Two tests hold them against cargo-deny
+(`cargo nextest run --run-ignored only`): on generated lockfiles, and on generated changes, where nothing that cargo-deny
+starts to fail on may pass in silence. In [mek](https://github.com/tinkworks/mek), with 396 packages, the
+check takes 24 ms and `cargo-deny --offline --locked check bans sources` 0.49 s (means of 15 runs, M3 Max, 2026-12-20,
+`hyperfine -N --warmup 2`).
+
+Most changes end in `can't tell`. Of the last 325 changes to a lockfile, a manifest or a `deny.toml` in 16 of our
+repositories, each by its own `deny.toml`, 319 did (2026-12-20, `--base <commit>^ --head <commit>` on up to 60 of each): all 309
+that touch a `Cargo.toml`, since each of those files denies wildcards.
 
 ### On GitHub
 
@@ -147,8 +165,8 @@ let report = compare(&old, &new, &["syn".to_owned()], &[Kind::Duplicate])?;
 // report.changes, report.warnings and report.problems hold one line of text per entry
 ```
 
-`deny(&old, Some(&Deny::parse(&old_toml)?), &new, &Deny::parse(&new_toml)?)` judges by a cargo-deny configuration. Pass
-`None` if the base had none. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
+`deny(&old, Some(&Deny::parse(&old_toml)?), &new, &Deny::parse(&new_toml)?, Manifests::Changed)` judges by a cargo-deny
+configuration. Pass `None` if the base had none, and `Manifests::Same` only if no `Cargo.toml` differs between the two sides. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
 `left` names the checks that are never made here.
 
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read
@@ -171,8 +189,9 @@ quote any part of the lockfile.
 - It doesn't know about advisories or licenses, and about bans and sources only with `--deny-toml`. Keep
   [cargo-deny](https://embarkstudios.github.io/cargo-deny/) on `main`, and without `--deny-toml` on every dependency change.
 - `--deny-toml` takes everything in the lockfile for built, so it can report a crate that your features and targets never
-  build, and can't see that a skip or an allowed source is of use only to such a crate. A change to `Cargo.toml` that builds
-  such a crate and leaves the lockfile as it is goes unseen. On the 21 of 31 lockfiles of our repositories that cargo-deny
+  build. It doesn't see what cargo-deny only warns about: that a skip is of use only to such a crate, or an allowed source
+  with a level below `deny`, or that a warning is new where there may have been one before. It also doesn't see an edit of a
+  crate of yours outside the repository or in a submodule. On the 21 of 31 lockfiles of our repositories that cargo-deny
   could load offline (2026-12-20), with every feature, target and dev-dependency on, it found 7 duplicates of 4 crates that
   cargo-deny didn't, all of crates that cargo locks and nothing turns on, and missed none.
 - "Locked in 2 versions" doesn't always mean compiled twice: cargo also locks packages that nothing turns on.

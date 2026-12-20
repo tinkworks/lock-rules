@@ -101,6 +101,8 @@ jobs:
       # The rules of `--deny-toml` against cargo-deny itself. Its version is the one src/deny.rs names.
       - if: ${{ !inputs.test }}
         run: cargo nextest run --locked --cargo-profile ci --profile ci --run-ignored only
+        env:
+          CARGO_DENY_CASES: all
       # The example in the docs, and the library as its users get it: without `cli`.
       - if: ${{ !inputs.test }}
         run: cargo test --doc --locked --no-default-features --profile ci

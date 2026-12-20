@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use lock_rules::{Deny, Kind, Lock, compare, deny, stale};
+use lock_rules::{Deny, Kind, Lock, Manifests, compare, deny, stale};
 
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -60,7 +60,7 @@ fn what_cannot_be_judged_is_an_error_that_a_caller_can_pass_on() {
 fn a_change_is_judged_by_a_cargo_deny_configuration() {
     let (old, new) = (lock("0.1.0", &[("1.0.0", "x")]), lock("0.1.0", &[("1.0.0", "x"), ("2.0.0", "z")]));
     let policy = Deny::parse("[bans]\nmultiple-versions = \"deny\"\ndeny = [\"a@2\"]").unwrap();
-    let found = deny(&old, Some(&policy), &new, &policy).unwrap();
+    let found = deny(&old, Some(&policy), &new, &policy, Manifests::Same).unwrap();
     assert_eq!(found.problems, ["banned: crate 'a = 2.0.0' is explicitly banned"]);
     let [unsure] = &found.unsure[..] else { panic!("{found:?}") };
     assert!(unsure.starts_with("duplicate: found 2 duplicate entries for crate 'a': 1.0.0 and 2.0.0; can't tell: "), "{unsure}");

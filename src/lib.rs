@@ -36,7 +36,7 @@ mod deny;
 mod diff;
 mod stale;
 
-pub use deny::{Denied, Deny, deny};
+pub use deny::{Denied, Deny, Manifests, deny};
 pub use diff::{Kind, Lock, Report, compare};
 pub use stale::{Stale, stale};
 

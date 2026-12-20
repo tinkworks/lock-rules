@@ -633,6 +633,22 @@ fn judges_the_change_by_a_cargo_deny_configuration() {
     );
     assert_eq!(err, format!("{left}lock-rules: 0 change(s), 1 problem(s), 1 it can't tell\n"));
 
+    // Only a Cargo.toml shows a wildcard dependency, and here any of them may have one now.
+    write("deny.toml", "[bans]\nwildcards = \"deny\"\n");
+    std::fs::create_dir_all(root.join("crates/app")).expect("mkdir");
+    write("crates/app/Cargo.toml", "[dependencies]\na = \"1\"\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "four"]);
+    assert_eq!(run(&["--deny-toml", "deny.toml"]).0, Some(0));
+    write("crates/app/Cargo.toml", "[dependencies]\na = \"*\"\n");
+    let wildcard = "! can't tell: only a Cargo.toml shows a wildcard dependency (bans.wildcards), and the change may touch one\n";
+    let (code, out, _) = run(&["--deny-toml", "deny.toml"]);
+    assert_eq!((code, out.as_str()), (Some(2), wildcard), "from the disk");
+    git(&root, &["commit", "-qam", "five"]);
+    let (code, out, _) = run(&["--deny-toml", "deny.toml", "--base", "HEAD^", "--head", "HEAD"]);
+    assert_eq!((code, out.as_str()), (Some(2), wildcard), "from commits");
+    assert_eq!(run(&["--deny-toml", "deny.toml"]).0, Some(0));
+
     write("deny.toml", "[bans]\ndenny = []\n");
     assert_eq!(run(&["--deny-toml", "deny.toml"]).0, Some(2), "a key cargo-deny doesn't know");
     assert_eq!(run(&["--deny-toml", "missing.toml"]).0, Some(2));

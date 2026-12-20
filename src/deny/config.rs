@@ -63,7 +63,7 @@ pub(super) struct Ban {
 }
 
 /// An entry of `graph.exclude`: one version, not a range.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Exclude {
     pub(super) name: String,
     pub(super) version: Option<Version>,
@@ -90,6 +90,7 @@ pub struct Deny {
     pub(super) skip_trees: Vec<(PackageSpec, Option<usize>)>,
     pub(super) multiple_versions: Level,
     pub(super) include_dev: bool,
+    pub(super) wildcards: Level,
     pub(super) allow_workspace: bool,
     pub(super) exclude: Vec<Exclude>,
     pub(super) exclude_dev: bool,
@@ -393,6 +394,22 @@ fn graph(root: &mut Keys, rest: &mut Table) -> Result<(Vec<String>, bool, bool),
 }
 
 impl Deny {
+    /// Whether `[graph]` says the same in both, so that the same lockfile and manifests give the same graph.
+    pub(super) fn same_graph(&self, other: &Self) -> bool {
+        let rest =
+            |deny: &Self| deny.rest.iter().filter(|(key, _)| key.starts_with("graph.")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let (one, two): (Table, Table) = (rest(self), rest(other));
+        one == two
+            && self.exclude == other.exclude
+            && (self.exclude_dev, self.exclude_unpublished) == (other.exclude_dev, other.exclude_unpublished)
+    }
+
+    /// Whether `[sources]` allows the same in both.
+    pub(super) fn same_sources(&self, other: &Self) -> bool {
+        let allowed = |deny: &Self| deny.allowed.iter().map(|entry| (entry.text.clone(), entry.exact)).collect::<Vec<_>>();
+        allowed(self) == allowed(other) && self.orgs == other.orgs && self.git_spec == other.git_spec
+    }
+
     /// The checks that are left to cargo-deny whatever a change does, as in [`Denied::left`](crate::Denied::left).
     pub fn left(&self) -> &[String] {
         &self.left
@@ -428,7 +445,8 @@ impl Deny {
         let mut bans = root.section("bans")?;
         let mut unanswered = unanswered(&mut bans, &mut rest)?;
         let mut left = vec!["advisories".to_owned(), "licenses".to_owned()];
-        if bans.level("wildcards", Level::Allow)? != Level::Allow {
+        let wildcards = bans.level("wildcards", Level::Allow)?;
+        if wildcards != Level::Allow {
             left.push("bans.wildcards".into());
         }
         let Crates { bans: banned, single, skips, skip_trees } = crates(&mut bans)?;
@@ -472,6 +490,7 @@ impl Deny {
             skip_trees,
             multiple_versions,
             include_dev,
+            wildcards,
             allow_workspace,
             exclude: excluded.iter().filter(|text| !text.contains('/')).filter_map(|text| exclude(text)).collect(),
             exclude_dev,
