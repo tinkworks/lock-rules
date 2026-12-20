@@ -7,9 +7,10 @@
 //! **What the lockfile can't prove to be the same before and after the change is a "can't tell", never silence.**
 //!
 //! Whether a crate counts follows from our own manifests, from `[graph]`, and from the crates above it with what they need:
-//! a published crate's own manifest never changes. So if the manifests and `[graph]` are the same, and the crate and everything
-//! above it are the same packages with the same dependents, each with the same versions of it, it counts now if it counted
-//! before ([`Judge::steady`]). Only then is a finding that was there before left out ([`Change::silent`]).
+//! a published crate's own manifest never changes. So if the manifests and `[graph]` are proven to be the same, as they were
+//! written ([`Deny::same`]), and the crate and everything above it are the same packages with the same dependents, each with
+//! the same versions of it, it counts now if it counted before ([`Judge::steady`]). Only then is a finding that was there
+//! before left out ([`Change::silent`]).
 #![deny(clippy::arithmetic_side_effects)]
 
 mod config;
@@ -21,7 +22,7 @@ use std::rc::Rc;
 use semver::Version;
 
 pub use config::Deny;
-use config::{Level, PackageSpec, shown};
+use config::{Level, PackageSpec, Part, shown};
 use source::{Source, Spec};
 
 use crate::diff::{Lock, cut, origin, readable};
@@ -60,12 +61,14 @@ pub struct Denied {
     pub left: Vec<String>,
 }
 
-/// Whether the change touches a manifest, which decides what of the lockfile counts and can hold a wildcard dependency.
+/// Whether the change touches a manifest, which decides what of the lockfile counts and can hold a wildcard dependency. A
+/// manifest here is every file that cargo takes dependencies from: each `Cargo.toml`, and each `.cargo/config.toml` and
+/// `.cargo/config`, which can patch another crate in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Manifests {
-    /// No `Cargo.toml` differs between the two sides.
+    /// It is proven that none differs between the two sides.
     Same,
-    /// One does, or nobody looked.
+    /// One does, or that isn't proven: nobody looked, one can't be read, or one is behind a link or in a submodule.
     Changed,
 }
 
@@ -555,28 +558,48 @@ struct Change<'a> {
     new: &'a Judge<'a>,
     /// What [`Judge::steady`] says, or nothing if a manifest or `[graph]` changed.
     steady: Vec<Option<usize>>,
+    same: Written,
     steps: Steps,
+}
+
+/// Which settings are written the same on both sides.
+#[expect(clippy::struct_excessive_bools, reason = "each is another setting")]
+struct Written {
+    deny: bool,
+    skips: bool,
+    skip_tree: bool,
+    allow_workspace: bool,
+    sources: bool,
 }
 
 impl<'a> Change<'a> {
     fn new(old: &'a Judge<'a>, new: &'a Judge<'a>, manifests: Manifests) -> Self {
-        let same = manifests == Manifests::Same && old.deny.same_graph(new.deny) && old.manifests() == new.manifests();
+        let same = manifests == Manifests::Same && old.deny.same(new.deny, Part::Graph) && old.manifests() == new.manifests();
         let steady = if same { new.steady(old) } else { vec![None; new.packages.len()] };
-        Self { old, new, steady, steps: Steps(STEPS) }
+        let same = |part| old.deny.same(new.deny, part);
+        let skip_tree = same(Part::Bans("skip-tree"));
+        let same = Written {
+            deny: same(Part::Bans("deny")),
+            skips: skip_tree && same(Part::Bans("skip")),
+            skip_tree,
+            allow_workspace: same(Part::Bans("allow-workspace")),
+            sources: same(Part::Sources),
+        };
+        Self { old, new, steady, same, steps: Steps(STEPS) }
     }
 
     /// Whether the settings that made a finding at the base are no milder there than now.
     fn as_strict(&self, was: &Finding) -> bool {
         let (old, new) = (self.old.deny, self.new.deny);
         match was.about {
-            About::Banned(_) => !was.loose || old.allow_workspace == new.allow_workspace,
+            About::Banned(_) => !was.loose || self.same.allow_workspace,
             About::Duplicate(_) => {
                 let level = old.multiple_versions == Level::Deny
-                    || old.multiple_versions >= new.multiple_versions && new.single.iter().all(|spec| old.single.contains(spec));
-                level && (old.include_dev || !new.include_dev) && (!was.loose || old.skip_trees == new.skip_trees)
+                    || old.multiple_versions >= new.multiple_versions && (new.single.is_empty() || self.same.deny);
+                level && (old.include_dev || !new.include_dev) && (!was.loose || self.same.skip_tree)
             }
             About::Source(_) | About::Underspecified(..) | About::UnusedSource(..) | About::UnusedOrg(..) => {
-                !was.loose || old.same_sources(new)
+                !was.loose || self.same.sources
             }
             About::Skip(_) | About::SkipTree(_) => true,
         }
@@ -612,10 +635,9 @@ impl<'a> Change<'a> {
 
     /// Whether one of our own crates may have a wildcard dependency that cargo-deny didn't find at the base.
     fn wildcard(&self) -> bool {
-        let (old, new) = (self.old.deny, self.new.deny);
-        let skips = old.skips == new.skips && old.skip_trees == new.skip_trees;
+        let new = self.new.deny;
         let own = self.new.packages.iter().zip(&self.steady).filter(|(p, _)| p.source.is_none());
-        new.wildcards == Level::Deny && own.map(|(_, was)| was).any(|was| was.is_none_or(|was| !skips && self.old.covered[was]))
+        new.wildcards == Level::Deny && own.map(|(_, was)| was).any(|was| was.is_none_or(|was| !self.same.skips && self.old.covered[was]))
     }
 }
 
@@ -1003,6 +1025,33 @@ mod tests {
         ] {
             assert_eq!(change(lock, old, lock, new).unsure, [format!("{line}; can't tell: {BEFORE}")], "{old}");
         }
+    }
+
+    #[test]
+    fn a_setting_is_the_same_only_if_it_is_written_the_same() {
+        let of = |old: &str, new: &str| {
+            let lock = app(&["g 1.0.0 git+file:///srv/g#0123456789abcdef0123456789abcdef01234567"]);
+            let ban = "bans.deny = ['g']\nsources.unknown-git = 'allow'\n";
+            change(&lock, &format!("{ban}{old}"), &lock, &format!("{ban}{new}")).unsure
+        };
+        let line = format!("banned: crate 'g = 1.0.0' is explicitly banned; can't tell: {BEFORE}");
+        // By URL, as an entry that cargo-deny ignores, by name, and at the top of the file.
+        for entry in ["file:///srv/g#g", "c@1", "c"] {
+            let old = format!("graph.exclude = ['{entry}']");
+            assert_eq!(of(&old, "graph.exclude = []"), [line.as_str()], "{entry}");
+            assert_eq!(of(&old, ""), [line.as_str()], "{entry}");
+            assert_eq!(of(&old.replace("graph.", ""), ""), [line.as_str()], "{entry}");
+            let url = entry.contains('/').then_some("can't tell: deny.toml sets a URL in graph.exclude, which the lockfile doesn't answer");
+            assert_eq!(of(&old, &old), url.map(str::to_owned).into_iter().collect::<Vec<_>>(), "{entry}");
+        }
+        assert_eq!(of("", ""), [""; 0]);
+
+        // The same holds for each key that a finding's exception rests on.
+        let two = app(&["a 1.0.0 -", "a 2.0.0 -"]);
+        let once = "bans.multiple-versions-include-dev = true\nbans.deny = [{ crate = 'a', deny-multiple-versions = true }]";
+        let more = once.replace("[{", "['x', {");
+        assert_eq!(change(&two, once, &two, once).unsure, [""; 0]);
+        assert_eq!(change(&two, once, &two, &more).unsure, [format!("{DUPLICATE}; can't tell: {BEFORE}")]);
     }
 
     #[test]

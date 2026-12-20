@@ -653,3 +653,168 @@ fn judges_the_change_by_a_cargo_deny_configuration() {
     assert_eq!(run(&["--deny-toml", "deny.toml"]).0, Some(2), "a key cargo-deny doesn't know");
     assert_eq!(run(&["--deny-toml", "missing.toml"]).0, Some(2));
 }
+
+/// A repository whose lockfile holds a banned crate that `app` needs only for a feature, so that nothing but a manifest says
+/// whether it counts. `more` adds to it before the commit.
+fn banned(name: &str, more: impl Fn(&Path)) -> std::path::PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("manifests").join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    put(&root, "app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\na = { version = \"1\", optional = true }\n");
+    put(&root, "ws/ci/note", "");
+    put(&root, "docs/note", "");
+    put(&root, ".gitignore", "target\nlocal\n");
+    put(&root, "ws/deny.toml", "[bans]\ndeny = [\"a\"]\n");
+    let a = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    let lock = format!("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n{a}");
+    put(&root, "ws/Cargo.lock", &lock);
+    more(&root);
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.fileMode", "true"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+    root
+}
+
+fn put(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    std::fs::create_dir_all(path.parent().expect("a folder")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn link(root: &Path, to: &str, file: &str) {
+    std::os::unix::fs::symlink(to, root.join(file)).expect("link");
+}
+
+/// The exit code for the folder `ws`, and what it says on stderr.
+fn judged(root: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let mut run = Command::new(env!("CARGO_BIN_EXE_lock-rules"));
+    let out = run.args(["--deny-toml", "deny.toml"]).args(args).current_dir(root.join("ws")).output().expect("run lock-rules");
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The exit codes after `edit`: from the disk, and then from commits.
+fn after(name: &str, more: impl Fn(&Path), edit: impl Fn(&Path)) -> [Option<i32>; 2] {
+    let root = banned(name, more);
+    edit(&root);
+    let disk = judged(&root, &[]).0;
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "two"]);
+    [disk, judged(&root, &["--base", "HEAD^", "--head", "HEAD"]).0]
+}
+
+const NEEDED: &str = "[package]\nname = \"app\"\n[dependencies]\na = \"1\"\n";
+const PROVEN: [Option<i32>; 2] = [Some(0); 2];
+const UNSURE: [Option<i32>; 2] = [Some(2); 2];
+
+#[test]
+fn the_same_manifests_are_proven_to_be_the_same() {
+    let plain = |_: &Path| {};
+    assert_eq!(after("nothing", plain, plain), PROVEN);
+    assert_eq!(after("other", plain, |root| put(root, "app/src/lib.rs", "")), PROVEN, "another file");
+    let mode = |root: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("app/Cargo.toml"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    assert_eq!(after("mode", plain, mode), PROVEN, "cargo reads the same bytes");
+    let links = |root: &Path| {
+        link(root, "ws/deny.toml", "deny.toml");
+        link(root, "../docs", "ws/docs");
+    };
+    assert_eq!(after("harmless", links, plain), PROVEN, "links that lead to no manifest");
+    let built = |root: &Path| {
+        put(root, "target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
+        put(root, "target/package/x/Cargo.toml", "");
+    };
+    assert_eq!(after("built", plain, built), PROVEN, "what cargo built");
+}
+
+#[test]
+fn a_manifest_that_is_not_the_same_is_never_passed_in_silence() {
+    let plain = |_: &Path| {};
+    assert_eq!(after("changed", plain, |root| put(root, "app/Cargo.toml", NEEDED)), UNSURE);
+    assert_eq!(after("added", plain, |root| put(root, "new/Cargo.toml", NEEDED)), UNSURE);
+    assert_eq!(after("deleted", plain, |root| std::fs::remove_file(root.join("app/Cargo.toml")).expect("remove")), UNSURE);
+    assert_eq!(after("renamed", plain, |root| std::fs::rename(root.join("app"), root.join("app2")).expect("rename")), UNSURE);
+    assert_eq!(after("ignored", plain, |root| put(root, "local/Cargo.toml", NEEDED))[0], Some(2), "git ignores it and cargo doesn't");
+
+    for file in [".cargo/config.toml", "ws/.cargo/config"] {
+        let patch = |to: &str| format!("[patch.crates-io]\nx = {{ path = \"{to}\" }}\n");
+        let name = format!("patch-{}", file.len());
+        assert_eq!(after(&name, |root| put(root, file, &patch("one")), |root| put(root, file, &patch("two"))), UNSURE, "{file}");
+    }
+    let include = |root: &Path| put(root, ".cargo/config.toml", "include = [\"more.toml\"]\n");
+    assert_eq!(after("include", include, |root| put(root, ".cargo/more.toml", "x = 1")), UNSURE, "a file of any name");
+}
+
+#[test]
+fn a_manifest_behind_a_link_or_a_submodule_is_never_passed_in_silence() {
+    let manifest = |root: &Path| {
+        put(root, "manifests/b.toml", "");
+        put(root, "b/note", "");
+        link(root, "../manifests/b.toml", "b/Cargo.toml");
+    };
+    assert_eq!(after("link", manifest, |root| put(root, "manifests/b.toml", NEEDED)), UNSURE);
+    let same = |_: &Path| {};
+    assert_eq!(
+        after("link-swapped", same, |root| {
+            std::fs::rename(root.join("app/Cargo.toml"), root.join("app/real")).expect("rename");
+            link(root, "real", "app/Cargo.toml");
+        }),
+        UNSURE
+    );
+    for (name, to, file) in [
+        ("folder", "app", "b"),
+        ("config", "docs", ".cargo"),
+        ("outside", "../../x", "b"),
+        ("absolute", "/nowhere", "b"),
+        ("dangling", "nowhere", "b"),
+        ("through", "ws/ci/../..", "b"),
+        ("root", ".", "b"),
+    ] {
+        assert_eq!(after(name, |root| link(root, to, file), same), UNSURE, "{name}: {file} -> {to}");
+    }
+    let chain = |root: &Path| {
+        link(root, "docs", "one");
+        link(root, "one", "two");
+    };
+    assert_eq!(after("chain", chain, same), UNSURE, "a link to a link");
+
+    let root = banned("submodule", same);
+    git(&root, &["update-index", "--add", "--cacheinfo", "160000,0123456789012345678901234567890123456789,sub"]);
+    git(&root, &["commit", "-qm", "two"]);
+    let (code, err) = judged(&root, &[]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("can't prove that the manifests are the same: sub is a submodule"), "{err}");
+}
+
+#[test]
+fn the_users_git_settings_change_no_answer() {
+    let root = banned("settings", |root| put(root, ".gitattributes", "Cargo.toml -diff\n"));
+    git(&root, &["config", "diff.relative", "true"]);
+    git(&root, &["update-index", "--assume-unchanged", "app/Cargo.toml"]);
+    assert_eq!(judged(&root, &[]).0, Some(0));
+    put(&root, "app/Cargo.toml", NEEDED);
+    assert_eq!(judged(&root, &[]).0, Some(2), "diff.relative, in a folder beside the manifest");
+
+    let root = banned("pathspecs", |_| {});
+    put(&root, "app/Cargo.toml", NEEDED);
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_NOGLOB_PATHSPECS"] {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_lock-rules"));
+        let out = run.args(["--deny-toml", "deny.toml"]).env(name, "1").current_dir(root.join("ws")).output().expect("run lock-rules");
+        assert_eq!(out.status.code(), Some(2), "{name}");
+    }
+}
+
+#[test]
+fn a_shallow_clone_answers_only_for_the_commits_it_has() {
+    let root = banned("whole", |_| {});
+    put(&root, "ws/ci/note", "new");
+    git(&root, &["commit", "-qam", "two"]);
+    let from = format!("file://{}", root.display());
+    for (depth, code) in [("2", 0), ("1", 2)] {
+        let name = format!("../shallow-{depth}");
+        let _ = std::fs::remove_dir_all(root.join(&name));
+        git(&root, &["clone", "-q", "--depth", depth, &from, &name]);
+        assert_eq!(judged(&root.join(&name), &["--base", "HEAD^"]).0, Some(code), "depth {depth}");
+    }
+}

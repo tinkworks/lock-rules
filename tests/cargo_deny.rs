@@ -14,6 +14,8 @@ use std::process::Command;
 use lock_rules::{Denied, Deny, Lock, Manifests, deny};
 
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+/// The version whose rules `src/deny.rs` follows. Another one can have others.
+const CARGO_DENY: &str = "cargo-deny 0.22.2";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// `SplitMix64`.
@@ -527,6 +529,8 @@ fn every_case() -> bool {
 fn on_threads<T: Send>(name: &str, cases: u64, named: &[u64], run: impl Fn(&Path, u64) -> T + Sync) -> Vec<T> {
     // For each of the two tests.
     const THREADS: usize = 2;
+    let version = Command::new("cargo-deny").arg("--version").output().expect("run cargo-deny").stdout;
+    assert_eq!(String::from_utf8_lossy(&version).trim(), CARGO_DENY, "the installed cargo-deny");
     let cases: Vec<u64> = (0..cases).chain(named.iter().copied()).collect();
     let start = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&start);
@@ -556,10 +560,11 @@ fn every_finding_is_one_cargo_deny_makes_and_none_of_its_own_is_missing() {
         agreed
     });
     let agreed: BTreeSet<String> = agreed.into_iter().flatten().collect();
+    // Else the cases are too tame to show anything.
     if !every_case() {
+        assert!(agreed.contains("banned") && agreed.contains("duplicate"), "{agreed:?}");
         return;
     }
-    // Else the cases are too tame to show anything.
     let all = [
         "banned",
         "duplicate",
@@ -583,10 +588,11 @@ fn what_a_change_makes_cargo_deny_fail_on_is_never_passed_in_silence() {
         on_threads("cargo-deny-changes", if every_case() { 600 } else { 110 }, NAMED, unsaid).into_iter().unzip();
     let missed: Vec<String> = missed.into_iter().flatten().collect();
     assert!(missed.is_empty(), "{} cases, such as {}", missed.len(), missed[0]);
+    let found: BTreeSet<String> = found.into_iter().flatten().collect();
     if !every_case() {
+        assert!(found.contains("banned") && found.contains("duplicate"), "{found:?}");
         return;
     }
-    let found: BTreeSet<String> = found.into_iter().flatten().collect();
     let all = [
         "banned",
         "duplicate",

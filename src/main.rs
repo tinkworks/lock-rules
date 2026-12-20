@@ -1,8 +1,11 @@
 //! Shows what a change did to Cargo.lock, and fails on the parts that need a person.
 
+mod manifests;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::thread::JoinHandle;
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -134,7 +137,10 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     let (start, head) = merge_base(&cli.base, cli.head.as_deref())?;
     let sides = if cli.head.is_some() { vec![&start, &head] } else { vec![&start] };
     // Beside the other one, like everything git is asked here.
-    let manifests = cli.deny_toml.as_ref().map(|_| manifests(&start, cli.head.as_ref().map(|_| head.as_str()))).transpose()?;
+    let manifests = cli.deny_toml.as_ref().map(|_| {
+        let (start, head) = (start.clone(), cli.head.as_ref().map(|_| head.clone()));
+        std::thread::spawn(move || manifests::same(&start, head.as_deref()))
+    });
     let paths: Vec<&PathBuf> = cli.deny_toml.iter().chain(&cli.lock).collect();
     let files = said_about(files, &sides, &paths)?;
     let mut files = &files[..];
@@ -172,20 +178,23 @@ fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Re
     }
 }
 
-/// Asks git whether a `Cargo.toml` differs between two commits, or between one and the files on disk. A new one that git
-/// doesn't track isn't seen here, but its crate is new in the lockfile.
-fn manifests(start: &str, head: Option<&str>) -> anyhow::Result<Child> {
-    let mut diff = Command::new("git");
-    diff.args(["diff", "--quiet", "--no-ext-diff", "--no-textconv", start]).args(head).args(["--", ":(top,glob)**/Cargo.toml"]);
-    diff.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("start git")
-}
-
-fn policies(cli: &Cli, path: &Path, files: &mut &[u8], start: &str, head: &str, manifests: Child) -> anyhow::Result<Policies> {
-    let diff = manifests.wait_with_output()?;
-    let manifests = match diff.status.code() {
-        Some(0) => Manifests::Same,
-        Some(1) => Manifests::Changed,
-        _ => bail!("git diff: {}", String::from_utf8_lossy(&diff.stderr).trim()),
+/// Both configurations, and whether the manifests are proven to be the same: whatever isn't counts as changed.
+fn policies(
+    cli: &Cli,
+    path: &Path,
+    files: &mut &[u8],
+    start: &str,
+    head: &str,
+    manifests: JoinHandle<anyhow::Result<bool>>,
+) -> anyhow::Result<Policies> {
+    let manifests = match manifests.join() {
+        Ok(Ok(true)) => Manifests::Same,
+        Ok(Ok(false)) => Manifests::Changed,
+        unproven => {
+            let why = unproven.map_or_else(|_| "it stopped".into(), |same| same.map_or_else(|e| format!("{e:#}"), |_| String::new()));
+            eprintln!("lock-rules: can't prove that the manifests are the same: {}", harmless(&why));
+            Manifests::Changed
+        }
     };
     let old = next_file(files, start, path)?;
     let new = new_side(cli, files, head, path)?;

@@ -63,7 +63,7 @@ pub(super) struct Ban {
 }
 
 /// An entry of `graph.exclude`: one version, not a range.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(super) struct Exclude {
     pub(super) name: String,
     pub(super) version: Option<Version>,
@@ -109,6 +109,18 @@ pub struct Deny {
     pub(super) left: Vec<String>,
     /// All that isn't judged here, to tell whether a change touches it.
     pub(super) rest: Table,
+    /// The whole file as it was read, for [`Deny::same`].
+    raw: Table,
+}
+
+/// A part of the configuration that decides about a finding together with others.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Part {
+    /// All that decides what counts: `[graph]`, and what is outside the tables, where cargo-deny still accepts its keys.
+    Graph,
+    Sources,
+    /// A key of `[bans]`.
+    Bans(&'static str),
 }
 
 /// Text from the configuration as a finding repeats it: one line, not long, and nothing GitHub would obey.
@@ -394,20 +406,26 @@ fn graph(root: &mut Keys, rest: &mut Table) -> Result<(Vec<String>, bool, bool),
 }
 
 impl Deny {
-    /// Whether `[graph]` says the same in both, so that the same lockfile and manifests give the same graph.
-    pub(super) fn same_graph(&self, other: &Self) -> bool {
-        let rest =
-            |deny: &Self| deny.rest.iter().filter(|(key, _)| key.starts_with("graph.")).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let (one, two): (Table, Table) = (rest(self), rest(other));
-        one == two
-            && self.exclude == other.exclude
-            && (self.exclude_dev, self.exclude_unpublished) == (other.exclude_dev, other.exclude_unpublished)
-    }
-
-    /// Whether `[sources]` allows the same in both.
-    pub(super) fn same_sources(&self, other: &Self) -> bool {
-        let allowed = |deny: &Self| deny.allowed.iter().map(|entry| (entry.text.clone(), entry.exact)).collect::<Vec<_>>();
-        allowed(self) == allowed(other) && self.orgs == other.orgs && self.git_spec == other.git_spec
+    /// Whether a part of the configuration is the same in both, so that it leaves nothing open about a finding.
+    ///
+    /// **This compares the TOML values as they were read, and never what was understood of them.** An entry that is skipped,
+    /// ignored or only counted on the way into the other fields would be lost there, and a change of it would look like none.
+    /// So two ways to write one thing are a change too, which costs a "can't tell" and hides nothing. Only whether a lint
+    /// level or a flag is milder is asked of the fields, since its value is all there is to such a key.
+    pub(super) fn same(&self, other: &Self, part: Part) -> bool {
+        const APART: &[&str] = &["advisories", "bans", "licenses", "output", "sources"];
+        let (one, two) = (&self.raw, &other.raw);
+        match part {
+            Part::Graph => {
+                let decides = |(key, _): &(&String, &Value)| !APART.contains(&key.as_str());
+                one.iter().filter(decides).eq(two.iter().filter(decides))
+            }
+            Part::Sources => one.get("sources") == two.get("sources"),
+            Part::Bans(key) => {
+                let [one, two] = [one, two].map(|raw| raw.get("bans").and_then(|bans| bans.get(key)));
+                one == two
+            }
+        }
     }
 
     /// The checks that are left to cargo-deny whatever a change does, as in [`Denied::left`](crate::Denied::left).
@@ -429,6 +447,7 @@ impl Deny {
             return Err(Error(format!("the configuration nests more than {DEEP} deep, or holds a key of more than {PARTS} parts")));
         }
         let root: Table = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
+        let raw = root.clone();
         let mut root = Keys { at: String::new(), table: root };
         let mut rest = Table::new();
         for key in ["advisories", "licenses"] {
@@ -509,6 +528,7 @@ impl Deny {
             },
             left,
             rest,
+            raw,
         };
         sources.done()?;
         root.done()?;
