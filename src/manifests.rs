@@ -71,6 +71,8 @@ pub(crate) struct Configs {
     pub(crate) new: Vec<(String, String)>,
     /// What can't be judged, as lines that say why.
     pub(crate) unread: Vec<String>,
+    /// The folder of a `CARGO_HOME` inside the repository.
+    pub(crate) home: Option<String>,
 }
 
 /// Whether the manifests are proven to be the same, or why that can't be proven, and cargo's configuration on both sides.
@@ -155,7 +157,7 @@ fn same(old: &Side, new: &Side) -> anyhow::Result<bool> {
 
 /// cargo's configuration on both sides. A configuration behind a link on the new side can't be judged.
 fn configs(old: &Side, new: &Side) -> anyhow::Result<Configs> {
-    let mut found = Configs { old: old.configs()?, new: new.configs()?, unread: Vec::new() };
+    let mut found = Configs { old: old.configs()?, new: new.configs()?, unread: Vec::new(), home: new.names.home.clone() };
     for (path, to) in &new.links {
         if new.names.config(path) || is(path, ".cargo") || new.names.home.as_ref() == Some(path) {
             found.unread.push(format!("can't tell: {path} is a link to {to}, and cargo reads its configuration through it"));

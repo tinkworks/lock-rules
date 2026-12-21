@@ -92,12 +92,15 @@ manifests too, so with one there everything on the disk counts as changed; `--he
 
 cargo's own configuration can change where packages come from while the lockfile stays as it was. So every
 `.cargo/config.toml` and `.cargo/config` in the repository, and the `config.toml` and `config` of a `CARGO_HOME` inside it,
-are read on both sides, also in a folder marked as a cache. What a file sets as it did before isn't reported. A setting
-that the change adds or edits passes only if it does nothing to where packages come from, as in `[build]`, `[alias]`,
-`[profile]`, `[target]` and `[env]`. Otherwise:
+are read on both sides, also in a folder marked as a cache. Each lockfile is judged by what cargo reads when it runs in the
+lockfile's folder, or in a folder inside it that has a `.cargo` folder: each setting from the nearest file, then those
+above it, then `CARGO_HOME`, and `config` instead of `config.toml` beside it. A file in another workspace's folder doesn't
+count, and a file that moves, or one farther away that counts once a nearer one is gone, is judged where it now counts.
+What cargo takes from the same file as before isn't reported. A setting that the change brings in passes only if it does
+nothing to where packages come from, as in `[build]`, `[alias]`, `[profile]`, `[target]` and `[env]`. Otherwise:
 
-- A source replacement (`replace-with` in `[source]`) is judged by where it leads in the end, through every configuration in
-  the repository. A place that `[sources]` doesn't explicitly allow is `source-not-allowed` with `unknown-registry` or
+- A source replacement (`replace-with` in `[source]`) is judged by where it leads in the end, if that isn't where it led
+  before. A place that `[sources]` doesn't explicitly allow is `source-not-allowed` with `unknown-registry` or
   `unknown-git` at `deny`, and a `can't tell` at a milder level: the lockfile goes on naming the source it replaces, so
   cargo-deny never sees it. A `directory` or `local-registry`, or a name that no configuration here defines, is a `can't tell`.
 - A registry in `[registries]` and a `git` or `registry` in `[patch]` are judged at their level, as the lockfile shows them
@@ -105,7 +108,7 @@ that the change adds or edits passes only if it does nothing to where packages c
 - `paths`, `include` (whether it changed or not), `net.git-fetch-with-cli`, a proxy, a certificate or `ssh` hosts, an alias
   that passes `--config`, a key it doesn't know, a file that isn't TOML and a configuration behind a symlink are a `can't tell`.
 
-These lines come once, before those of the lockfiles, and with `--github` on no file.
+These lines come with the lockfile's own, and with `--github` on that lockfile.
 
 What can't be told ends in `can't tell` and a reason, and the exit code is 2: run cargo-deny for the answer.
 
@@ -193,7 +196,7 @@ let report = compare(&old, &new, &["syn".to_owned()], &[Kind::Duplicate])?;
 `deny(&old, Some(&Deny::parse(&old_toml)?), &new, &Deny::parse(&new_toml)?, Manifests::Changed)` judges by a cargo-deny
 configuration. Pass `None` if the base had none, and `Manifests::Same` only if it is proven that no
 `Cargo.toml`, `.cargo/config.toml` or `.cargo/config` differs between the two sides. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
-`left` names the checks that are never made here. `cargo_config(&old, &new, &deny)` judges a change to cargo's configuration
+`left` names the checks that are never made here. `cargo_config(&old, &new, "crates/x", None, &deny)` judges a change to cargo's configuration
 files, given as their paths and texts on each side.
 
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read

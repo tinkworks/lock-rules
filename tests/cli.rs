@@ -836,15 +836,21 @@ fn configured(name: &str, more: impl Fn(&Path)) -> std::path::PathBuf {
 
 /// The exit code and what is printed, from the disk and then from commits, after `edit`. `home` is `CARGO_HOME`.
 fn configured_after(root: &Path, home: Option<&str>, edit: impl Fn(&Path)) -> [(Option<i32>, String); 2] {
+    configured_runs(root, home, &[], edit).map(|(code, out, _)| (code, out))
+}
+
+/// The exit code, stdout and stderr, from the disk and then from commits, after `edit`, with these arguments.
+fn configured_runs(root: &Path, home: Option<&str>, args: &[&str], edit: impl Fn(&Path)) -> [(Option<i32>, String, String); 2] {
     edit(root);
-    let run = |args: &[&str]| {
+    let run = |more: &[&str]| {
         let mut run = Command::new(env!("CARGO_BIN_EXE_lock-rules"));
-        run.args(["--deny-toml", "deny.toml"]).args(args).current_dir(root).env_remove("CARGO_HOME");
+        run.args(["--deny-toml", "deny.toml"]).args(args).args(more).current_dir(root).env_remove("CARGO_HOME");
         if let Some(home) = home {
             run.env("CARGO_HOME", root.join(home));
         }
         let out = run.output().expect("run lock-rules");
-        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
     };
     let disk = run(&[]);
     git(root, &["add", "-A"]);
@@ -883,7 +889,8 @@ fn a_new_cargo_config_in_a_plain_folder_is_reported() {
         let root = configured(&format!("{name}-vendored"), |_| {});
         let [(disk, out), (commits, _)] = configured_after(&root, None, |root| put(root, file, vendored));
         assert_eq!((disk, commits), (Some(2), Some(2)), "{file}");
-        assert!(out.contains("leads to the directory vendor, and the lockfile doesn't show what is in it"), "{out}");
+        let vendor = file.replace(".cargo/config.toml", "vendor").replace(".cargo/config", "vendor");
+        assert!(out.contains(&format!("leads to the directory {vendor}, and the lockfile doesn't show what is in it")), "{out}");
     }
 }
 
@@ -915,4 +922,67 @@ fn an_unchanged_cargo_config_is_not_reported() {
     });
     let found = configured_after(&root, Some("cargo-home"), |root| put(root, "src/lib.rs", ""));
     assert_eq!(found, [(Some(0), String::new()), (Some(0), String::new())]);
+}
+
+/// A second workspace in `b`, with the same lockfile.
+fn workspace_b(root: &Path) {
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    put(root, "b/Cargo.lock", &lock);
+    put(root, "b/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\na = \"1\"\n");
+}
+
+/// Whatever another folder had, the configuration that cargo reads in `b` is what counts for `b/Cargo.lock`.
+fn in_b(name: &str, more: impl Fn(&Path), edit: impl Fn(&Path)) -> [(Option<i32>, String, String); 2] {
+    let root = configured(name, |root| {
+        workspace_b(root);
+        more(root);
+    });
+    configured_runs(&root, None, &["--lock", "b/Cargo.lock"], edit)
+}
+
+fn reported(file: &str) -> [(Option<i32>, String, String); 2] {
+    let line = format!(
+        "! source-not-allowed: detected 'registry' source not explicitly allowed: https://mirror.example/index \
+                        (source.crates-io.replace-with in {file})\n"
+    );
+    let summary = "lock-rules: left to cargo-deny: advisories, licenses\n\
+                   lock-rules: 0 change(s), 1 problem(s)\n";
+    let one = (Some(1), line, summary.to_owned());
+    [one.clone(), one]
+}
+
+#[test]
+fn a_replacement_another_workspace_had_is_reported_in_this_one() {
+    let m2 = "[source.crates-io]\nreplace-with = \"m2\"\n[source.m2]\nregistry = \"https://mirror.example/index\"\n";
+    let found = in_b("two-workspaces", |root| put(root, "a/.cargo/config.toml", MIRROR), |root| put(root, "b/.cargo/config.toml", m2));
+    assert_eq!(found, reported("b/.cargo/config.toml"));
+}
+
+#[test]
+fn a_replacement_moved_up_to_the_root_is_reported_below_it() {
+    let found = in_b(
+        "moved-to-root",
+        |root| put(root, "a/.cargo/config.toml", MIRROR),
+        |root| {
+            std::fs::remove_dir_all(root.join("a/.cargo")).unwrap();
+            put(root, ".cargo/config.toml", MIRROR);
+        },
+    );
+    assert_eq!(found, reported(".cargo/config.toml"));
+}
+
+#[test]
+fn a_replacement_farther_away_is_reported_once_the_nearer_one_is_gone() {
+    let ok = "[source.crates-io]\nreplace-with = \"ok\"\n[source.ok]\nregistry = \"https://ok.example/index\"\n";
+    let more = |root: &Path| {
+        put(
+            root,
+            "deny.toml",
+            "[sources]\nunknown-registry = \"deny\"\nallow-registry = [\"https://ok.example/index\", \"https://github.com/rust-lang/crates.io-index\"]\n",
+        );
+        put(root, ".cargo/config.toml", MIRROR);
+        put(root, "b/.cargo/config.toml", ok);
+    };
+    let found = in_b("nearer-gone", more, |root| std::fs::remove_dir_all(root.join("b/.cargo")).unwrap());
+    assert_eq!(found, reported(".cargo/config.toml"));
 }

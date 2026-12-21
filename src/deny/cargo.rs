@@ -4,16 +4,18 @@
 //! override, a `git` that follows git's own settings. The lockfile then still names the source it replaced, so neither
 //! cargo-deny's `sources` check nor the lockfile sees it. So:
 //!
-//! **A setting that the change adds or edits passes only if it surely does nothing to where packages come from, or if
+//! **A setting that the change adds, edits or brings into use passes only if it surely does nothing to where packages come from, or if
 //! `[sources]` allows the place it names. Anything else is a finding or a "can't tell".**
 //!
-//! A replacement is judged by where it leads in the end, through every configuration of the repository: one that leads to a
+//! Each workspace is judged by the configuration that cargo reads there: the nearest file first, then those above it. A
+//! replacement is judged by where it leads in the end, if that isn't where it led before: one that leads to a
 //! place that isn't explicitly allowed is `source-not-allowed`, with `unknown-registry` or `unknown-git` at `deny`, and a
 //! "can't tell" at a milder level, since the lockfile won't show the place later either. A registry that `[registries]`
 //! declares and a `git` or `registry` in `[patch]` do show in the lockfile once they are used, and are judged at their level.
-//! A setting that is removed can't bring a package from anywhere new and isn't reported.
+//! A setting that is removed isn't reported, but what cargo now takes from a file farther away in its place is.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use toml::{Table, Value};
@@ -76,58 +78,83 @@ enum Place {
     Loop(String),
 }
 
-/// The configurations of one side, by name.
-#[derive(Default)]
-struct Names<'a> {
-    /// Each `[source]` entry, with the file it is in.
-    sources: BTreeMap<&'a str, Vec<(&'a str, &'a Table)>>,
-    /// Each `index` of `[registries]`.
-    registries: BTreeMap<&'a str, Vec<Place>>,
+/// What cargo makes of a chain of configurations, nearest first: each setting from the nearest file that has it, and every
+/// list, since cargo joins lists. Each setting with the path of its file.
+struct Effective<'a> {
+    settings: Vec<(Vec<&'a str>, &'a Value, &'a str)>,
 }
 
-impl<'a> Names<'a> {
-    fn of(files: &'a [(&'a str, Table)]) -> Self {
-        let mut names = Self::default();
-        for (path, table) in files {
-            for (name, entry) in table.get("source").and_then(Value::as_table).into_iter().flatten() {
-                if let Some(entry) = entry.as_table() {
-                    names.sources.entry(name).or_default().push((path, entry));
+impl<'a> Effective<'a> {
+    fn of(files: &[&'a (&'a str, Table)]) -> Self {
+        let (mut all, mut taken) = (Vec::new(), BTreeSet::new());
+        for (path, table) in files.iter().copied() {
+            let mut found = Vec::new();
+            settings(table, &mut Vec::new(), &mut found);
+            for (key, value) in found {
+                if value.is_array() || taken.insert(key.clone()) {
+                    all.push((key, value, *path));
                 }
             }
-            for (name, entry) in table.get("registries").and_then(Value::as_table).into_iter().flatten() {
-                let index = entry.get("index").and_then(Value::as_str);
-                names.registries.entry(name).or_default().push(index.map_or_else(|| Place::Nowhere(name.clone()), registry));
-            }
         }
-        names
+        Self { settings: all }
     }
 
-    /// The names that replace this one.
-    fn replaced(&self, name: &str) -> Vec<&'a str> {
-        let entries = self.sources.get(name).into_iter().flatten();
-        entries.filter_map(|(_, entry)| entry.get("replace-with")).map(|to| to.as_str().unwrap_or("")).collect()
+    /// A setting that isn't a list, with the path of its file.
+    fn get(&self, key: &[&str]) -> Option<(&'a Value, &'a str)> {
+        self.settings.iter().find(|(at, value, _)| at[..] == *key && !value.is_array()).map(|(_, value, path)| (*value, *path))
     }
 
-    /// Every place a replaced source may lead to, through every configuration. Empty if nothing replaces it.
+    /// Whether anything is set in this table.
+    fn has(&self, table: &[&str]) -> bool {
+        self.settings.iter().any(|(at, ..)| at.starts_with(table))
+    }
+
+    /// The name that replaces this one.
+    fn replaced(&self, name: &str) -> Option<&'a str> {
+        self.get(&["source", name, "replace-with"]).map(|(to, _)| to.as_str().unwrap_or(""))
+    }
+
+    /// Where a replaced source leads in the end. Empty if nothing replaces it.
     fn leads(&self, name: &'a str) -> BTreeSet<Place> {
-        let (mut found, mut seen) = (BTreeSet::new(), BTreeSet::from([name]));
-        let mut next = self.replaced(name);
-        while let Some(to) = next.pop() {
-            if !seen.insert(to) {
-                found.insert(Place::Loop(to.into()));
-                continue;
-            }
-            let more = self.replaced(to);
-            let entries = self.sources.get(to).into_iter().flatten().filter(|(_, entry)| !entry.contains_key("replace-with"));
-            let mut places: Vec<Place> = entries.map(|(_, entry)| place(to, entry)).collect();
-            places.extend(self.registries.get(to).into_iter().flatten().cloned());
-            if places.is_empty() && more.is_empty() {
-                places.push(if to == "crates-io" { Place::CratesIo } else { Place::Nowhere(to.into()) });
-            }
-            found.extend(places);
-            next.extend(more);
+        let (mut seen, mut found) = (BTreeSet::from([name]), BTreeSet::new());
+        let Some(mut to) = self.replaced(name) else { return found };
+        while seen.insert(to) {
+            let Some(next) = self.replaced(to) else {
+                if self.has(&["source", to]) {
+                    found.insert(self.source(to));
+                }
+                found.extend(self.declared(to));
+                if found.is_empty() {
+                    found.insert(if to == "crates-io" { Place::CratesIo } else { Place::Nowhere(to.into()) });
+                }
+                return found;
+            };
+            to = next;
         }
+        found.insert(Place::Loop(to.into()));
         found
+    }
+
+    /// Where a `[source]` entry is.
+    fn source(&self, name: &str) -> Place {
+        let keys = ["registry", "git", "directory", "local-registry"].into_iter();
+        let set: Vec<(&str, &Value, &str)> =
+            keys.filter_map(|key| self.get(&["source", name, key]).map(|(value, path)| (key, value, path))).collect();
+        match set[..] {
+            [("registry", Value::String(url), _)] => registry(url),
+            [("git", Value::String(url), _)] => Place::Git(url.clone()),
+            [("directory", Value::String(path), file)] => Place::Local("directory", based(file, path)),
+            [("local-registry", Value::String(path), file)] => Place::Local("local-registry", based(file, path)),
+            _ => Place::Nowhere(name.into()),
+        }
+    }
+
+    /// Where a registry of `[registries]` is, if there is one by this name.
+    fn declared(&self, name: &str) -> Option<Place> {
+        self.has(&["registries", name]).then(|| match self.get(&["registries", name, "index"]) {
+            Some((Value::String(url), _)) => registry(url),
+            _ => Place::Nowhere(name.into()),
+        })
     }
 }
 
@@ -136,16 +163,51 @@ fn registry(index: &str) -> Place {
     Place::Registry(index.into())
 }
 
-/// Where a `[source]` entry is.
-fn place(name: &str, entry: &Table) -> Place {
-    let text = |key| entry.get(key).map(|value| value.as_str().map(str::to_owned));
-    match (text("registry"), text("git"), text("directory"), text("local-registry")) {
-        (Some(Some(url)), None, None, None) => registry(&url),
-        (None, Some(Some(url)), None, None) => Place::Git(url),
-        (None, None, Some(Some(path)), None) => Place::Local("directory", path),
-        (None, None, None, Some(Some(path))) => Place::Local("local-registry", path),
-        _ => Place::Nowhere(name.into()),
+/// A path that a configuration names, as cargo reads it: from the folder that holds its `.cargo` folder, or a `CARGO_HOME`.
+fn based(file: &str, path: &str) -> String {
+    let base = file.rsplitn(3, '/').nth(2).unwrap_or("");
+    if base.is_empty() || path.starts_with(['/', '\\']) || path.contains(':') { path.into() } else { format!("{base}/{path}") }
+}
+
+/// The folder of a path, `""` at the root.
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether a file has a name that cargo reads its configuration from.
+fn is_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.eq_ignore_ascii_case("config") || name.eq_ignore_ascii_case("config.toml")
+}
+
+/// The folder that holds the `.cargo` folder of a configuration, if it is in one.
+fn holder(path: &str) -> Option<&str> {
+    let mut parts = path.rsplitn(3, '/');
+    let (_, cargo) = (parts.next()?, parts.next()?);
+    (is_config(path) && cargo.eq_ignore_ascii_case(".cargo")).then(|| parts.next().unwrap_or(""))
+}
+
+/// Whether `inner` is the folder `outer` or inside it. Some disks don't tell capital letters from small ones.
+fn holds(outer: &str, inner: &str) -> bool {
+    let start = inner.get(..outer.len()).is_some_and(|start| start.eq_ignore_ascii_case(outer));
+    outer.is_empty() || start && matches!(inner.as_bytes().get(outer.len()), None | Some(b'/'))
+}
+
+/// The configurations that cargo reads when it runs in the folder `start`, nearest first: one in each `.cargo` folder there
+/// and above it, then `CARGO_HOME`'s. Where both are there, cargo reads `config` and not `config.toml`.
+fn chain<'a>(files: &'a [(&'a str, Table)], start: &str, home: Option<&str>) -> Vec<&'a (&'a str, Table)> {
+    let mut found = Vec::new();
+    for file in files {
+        let toml = !file.0.rsplit('/').next().unwrap_or("").eq_ignore_ascii_case("config");
+        match holder(file.0) {
+            Some(at) if holds(at, start) => found.push((false, Reverse(at.len()), toml, file)),
+            _ if home.is_some_and(|home| parent(file.0) == home) && is_config(file.0) => found.push((true, Reverse(0), toml, file)),
+            _ => {}
+        }
     }
+    found.sort_by_key(|&(home, near, toml, _)| (home, near, toml));
+    let mut folders = BTreeSet::new();
+    found.into_iter().filter(|(.., file)| folders.insert(parent(file.0).to_ascii_lowercase())).map(|(.., file)| file).collect()
 }
 
 /// A configuration as a table, or why it can't be read.
@@ -284,68 +346,88 @@ fn judge(found: &mut Found, deny: &Deny, place: &Place, setting: &str, hidden: b
     }
 }
 
-/// What a change to cargo's configuration files does to where packages come from, judged by `[sources]` of `deny`.
+/// What a change to cargo's configuration files does to where packages come from in the workspace in `folder`, judged by
+/// `[sources]` of `deny`.
 ///
-/// `old` and `new` are every configuration that cargo may read for the workspace on each side, as their path and text:
-/// `.cargo/config.toml` and `.cargo/config` in the workspace and above it, and a `CARGO_HOME`'s `config.toml`. What a file
-/// sets as it did on the old side isn't reported. A setting that the change adds or edits passes only if it surely doesn't
-/// change where packages come from: `[build]`, `[alias]`, `[profile]` and the like. A source replacement, a `[patch]` from git
-/// or a registry, and a registry of `[registries]` are judged by `unknown-registry`, `unknown-git` and the allow lists of
-/// `[sources]`. A replacement with a directory, `paths`, `include`, `net.git-fetch-with-cli`, a file that isn't TOML or a key
-/// it doesn't know are in [`Denied::unsure`], as is a replacement that isn't allowed at a level below `deny`: the lockfile
-/// still names the source it replaces, so cargo-deny doesn't see it. An `include` is in it whether it changed or not.
+/// `old` and `new` are cargo's configuration files on each side, as their path and text. Paths start at the repository's root
+/// and have `/` between their parts; `folder` is one too, `""` for the root. They are every `.cargo/config.toml` and
+/// `.cargo/config` of the repository, and the `config.toml` and `config` of the `CARGO_HOME` in the folder `home`. They are
+/// judged as cargo reads them when it runs in `folder`, or in a folder inside it that has a `.cargo` folder: each setting
+/// from the nearest file, then those above it, then `CARGO_HOME`, and in a folder that has both, `config` and not
+/// `config.toml`. A file cargo doesn't read there isn't judged, nor a setting that cargo takes from the same file as it did
+/// on the old side.
+///
+/// A setting that the change brings in passes only if it surely doesn't change where packages come from: `[build]`,
+/// `[alias]`, `[profile]` and the like. A source replacement is judged by where it leads in the end, if that isn't where it
+/// led before. A `[patch]` from git or a registry and a registry of `[registries]` are judged by `unknown-registry`,
+/// `unknown-git` and the allow lists of `[sources]`. A replacement with a directory, `paths`, `include`,
+/// `net.git-fetch-with-cli`, a file that isn't TOML or a key it doesn't know are in [`Denied::unsure`], as is a replacement
+/// that isn't allowed at a level below `deny`: the lockfile still names the source it replaces, so cargo-deny doesn't see it.
+/// An `include` is in it whether it changed or not.
 ///
 /// Fails if the answer would hold more than 4 MB of text.
-pub fn cargo_config(old: &[(&str, &str)], new: &[(&str, &str)], deny: &Deny) -> Result<Denied, Error> {
+pub fn cargo_config(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str, home: Option<&str>, deny: &Deny) -> Result<Denied, Error> {
     let mut found = Found::default();
     let before: Vec<(&str, Table)> = old.iter().map(|(path, text)| (*path, read(text).unwrap_or_default())).collect();
-    let mut after = Vec::new();
+    let (mut after, mut unread) = (Vec::new(), BTreeMap::new());
     for (path, text) in new {
-        match read(text) {
-            Ok(table) => after.push((*path, table)),
-            Err(why) => found.unsure(format!("can't tell: {} can't be read: {why}", shown(path))),
-        }
+        let table = read(text).unwrap_or_else(|why| {
+            unread.insert(*path, why);
+            Table::new()
+        });
+        after.push((*path, table));
     }
-    for (path, table) in &after {
-        if table.contains_key("include") {
-            found.unsure(format!("can't tell: include in {} {INCLUDE}", shown(path)));
-        }
-    }
-    let (was, is) = (Names::of(&before), Names::of(&after));
-    let same: BTreeSet<&str> = new.iter().filter(|file| old.contains(file)).map(|(path, _)| *path).collect();
-    let nothing = Table::new();
-    for (path, table) in after.iter().filter(|(path, _)| !same.contains(path)) {
-        let old_table = before.iter().find(|(at, _)| at == path).map_or(&nothing, |(_, table)| table);
-        let (mut now, mut then) = (Vec::new(), Vec::new());
-        settings(table, &mut Vec::new(), &mut now);
-        settings(old_table, &mut Vec::new(), &mut then);
-        let then: BTreeMap<Vec<&str>, &Value> = then.into_iter().collect();
-        for (key, value) in now.into_iter().filter(|(key, value)| then.get(key) != Some(value)) {
-            let setting = format!("{} in {}", shown(&key.join(".")), shown(path));
-            match effect(&key, value) {
-                Effect::None | Effect::PatchRegistry("crates-io") => {}
-                Effect::Declares(place) => judge(&mut found, deny, &place, &setting, false),
-                Effect::PatchRegistry(name) => {
-                    let nowhere = [Place::Nowhere(name.into())];
-                    for place in is.registries.get(name).map_or(&nowhere[..], Vec::as_slice) {
-                        judge(&mut found, deny, place, &setting, false);
-                    }
-                }
-                Effect::Unsure(why) => found.unsure(format!("can't tell: {setting} {why}")),
+    let inside = before.iter().chain(&after).filter_map(|(path, _)| holder(path)).filter(|at| holds(folder, at));
+    let starts: BTreeSet<&str> = inside.chain([folder]).collect();
+    for start in starts {
+        let (was, is) = (chain(&before, start, home), chain(&after, start, home));
+        for (path, table) in &is {
+            if let Some(why) = unread.get(path) {
+                found.unsure(format!("can't tell: {} can't be read: {why}", shown(path)));
+            }
+            if table.contains_key("include") {
+                found.unsure(format!("can't tell: include in {} {INCLUDE}", shown(path)));
             }
         }
-    }
-    for (name, entries) in &is.sources {
-        let Some((path, _)) = entries.iter().find(|(_, entry)| entry.contains_key("replace-with")) else { continue };
-        let then = was.leads(name);
-        let setting = format!("source.{}.replace-with in {}", shown(name), shown(path));
-        for place in is.leads(name).difference(&then) {
-            judge(&mut found, deny, place, &setting, true);
-        }
+        changed(&mut found, deny, &Effective::of(&was), &Effective::of(&is));
     }
     let report = found.report;
     readable(report.problems.iter().chain(&report.warnings).chain(&report.unsure))?;
     Ok(report)
+}
+
+/// Judges what cargo takes from other files or with other values than before, in one folder.
+fn changed(found: &mut Found, deny: &Deny, was: &Effective, is: &Effective) {
+    let mut then: BTreeMap<(&[&str], &str), Vec<&Value>> = BTreeMap::new();
+    for (key, value, path) in &was.settings {
+        then.entry((&key[..], *path)).or_default().push(*value);
+    }
+    for (key, value, path) in &is.settings {
+        if then.get(&(&key[..], *path)).is_some_and(|values| values.contains(value)) {
+            continue;
+        }
+        let setting = format!("{} in {}", shown(&key.join(".")), shown(path));
+        match effect(key, value) {
+            Effect::None | Effect::PatchRegistry("crates-io") => {}
+            Effect::Declares(place) => judge(found, deny, &place, &setting, false),
+            Effect::PatchRegistry(name) => {
+                let place = is.declared(name).unwrap_or_else(|| Place::Nowhere(name.into()));
+                judge(found, deny, &place, &setting, false);
+            }
+            Effect::Unsure(why) => found.unsure(format!("can't tell: {setting} {why}")),
+        }
+    }
+    for (key, value, path) in &is.settings {
+        let ["source", name, "replace-with"] = key[..] else { continue };
+        if value.is_array() {
+            continue;
+        }
+        let then = was.leads(name);
+        let setting = format!("source.{}.replace-with in {}", shown(name), shown(path));
+        for place in is.leads(name).difference(&then) {
+            judge(found, deny, place, &setting, true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -355,7 +437,11 @@ mod tests {
     const REPLACED: &str = "[source.crates-io]\nreplace-with = 'mirror'\n[source.mirror]\nregistry = 'https://mirror.example/index'\n";
 
     fn judged(old: &[(&str, &str)], new: &[(&str, &str)], deny: &str) -> Vec<String> {
-        let found = cargo_config(old, new, &Deny::parse(deny).unwrap()).unwrap();
+        judged_in("", old, new, deny)
+    }
+
+    fn judged_in(folder: &str, old: &[(&str, &str)], new: &[(&str, &str)], deny: &str) -> Vec<String> {
+        let found = cargo_config(old, new, folder, Some("home"), &Deny::parse(deny).unwrap()).unwrap();
         let mark = |mark: char, lines: Vec<String>| lines.into_iter().map(move |line| format!("{mark} {line}"));
         mark('!', found.problems).chain(mark('?', found.warnings)).chain(mark('%', found.unsure)).collect()
     }
@@ -406,10 +492,10 @@ mod tests {
         let split = [(".cargo/config.toml", "[source.crates-io]\nreplace-with = 'mirror'\n")];
         let place = [("ws/.cargo/config.toml", "[source.mirror]\nregistry = 'https://mirror.example/index'\n")];
         let both = [split[0], place[0]];
-        assert_eq!(judged(&place, &both, deny).len(), 1, "the place is in a file that didn't change");
+        assert_eq!(judged_in("ws", &place, &both, deny).len(), 1, "the place is in a file that didn't change");
         let elsewhere = [("ws/.cargo/config.toml", "[source.mirror]\nregistry = 'https://other.example/index'\n")];
-        assert_eq!(judged(&both, &[split[0], elsewhere[0]], deny).len(), 1, "only the place changed");
-        let found = judged(&both, &split, deny);
+        assert_eq!(judged_in("ws", &both, &[split[0], elsewhere[0]], deny).len(), 1, "only the place changed");
+        let found = judged_in("ws", &both, &split, deny);
         let nowhere = "leads to mirror, which no configuration here gives a place";
         assert_eq!(found, [format!("% can't tell: source.crates-io.replace-with in .cargo/config.toml {nowhere}")]);
 
@@ -462,5 +548,86 @@ mod tests {
         let git = "[patch.crates-io]\na = { git = 'https://example.com/a' }\n";
         assert_eq!(added(git, "[sources]\nunknown-git = 'deny'\n").len(), 1);
         assert_eq!(added("[patch.crates-io]\na = { registry = 'nowhere' }\n", "").len(), 1, "a registry that isn't defined");
+    }
+
+    const DENY: &str = "[sources]\nunknown-registry = 'deny'\nallow-registry = ['https://ok.example/index']\n";
+
+    fn mirror(name: &str, url: &str) -> String {
+        format!("[source.crates-io]\nreplace-with = '{name}'\n[source.{name}]\nregistry = '{url}'\n")
+    }
+
+    fn not_allowed(file: &str) -> String {
+        format!(
+            "! source-not-allowed: detected 'registry' source not explicitly allowed: https://mirror.example/index \
+             (source.crates-io.replace-with in {file})"
+        )
+    }
+
+    #[test]
+    fn a_replacement_that_another_workspace_had_is_new_here() {
+        let a = ("a/.cargo/config.toml", REPLACED);
+        let m2 = mirror("m2", "https://mirror.example/index");
+        let b = ("b/.cargo/config.toml", m2.as_str());
+        assert_eq!(judged_in("b", &[a], &[a, b], DENY), [not_allowed("b/.cargo/config.toml")]);
+        assert_eq!(judged_in("a", &[a], &[a, b], DENY), [""; 0], "a's replacement is as it was");
+        assert_eq!(judged_in("", &[a], &[a, b], DENY), [not_allowed("b/.cargo/config.toml")], "cargo may run in b");
+    }
+
+    #[test]
+    fn a_replacement_moved_up_is_new_below() {
+        let (a, root) = (("a/.cargo/config.toml", REPLACED), (".cargo/config.toml", REPLACED));
+        assert_eq!(judged_in("b", &[a], &[root], DENY), [not_allowed(".cargo/config.toml")]);
+        assert_eq!(judged_in("a", &[a], &[root], DENY), [""; 0], "it leads where it led");
+    }
+
+    #[test]
+    fn a_replacement_farther_away_counts_once_a_nearer_one_is_gone() {
+        let ok = mirror("ok", "https://ok.example/index");
+        let (root, b) = ((".cargo/config.toml", REPLACED), ("b/.cargo/config.toml", ok.as_str()));
+        assert_eq!(judged_in("b", &[root, b], &[root, b], DENY), [""; 0], "the nearer one wins");
+        assert_eq!(judged_in("b", &[root, b], &[root], DENY), [not_allowed(".cargo/config.toml")]);
+        let edited = ("b/.cargo/config.toml", "[source.ok]\nregistry = 'https://ok.example/index'\n");
+        assert_eq!(judged_in("b", &[root, b], &[root, edited], DENY), [not_allowed(".cargo/config.toml")], "or edited");
+        let home = ("home/config.toml", REPLACED);
+        assert_eq!(judged_in("b", &[home, b], &[home], DENY), [not_allowed("home/config.toml")], "CARGO_HOME comes last");
+        assert_eq!(judged_in("b", &[home], &[home, b], DENY), [""; 0]);
+    }
+
+    #[test]
+    fn cargo_reads_config_and_not_config_toml_beside_it() {
+        let ok = mirror("ok", "https://ok.example/index");
+        let (plain, toml) = ((".cargo/config", ok.as_str()), (".cargo/config.toml", REPLACED));
+        assert_eq!(judged(&[], &[toml], DENY), [not_allowed(".cargo/config.toml")]);
+        assert_eq!(judged(&[], &[plain, toml], DENY), [""; 0]);
+        assert_eq!(judged(&[plain, toml], &[toml], DENY), [not_allowed(".cargo/config.toml")], "now cargo reads it");
+    }
+
+    #[test]
+    fn a_configuration_cargo_does_not_read_there_is_not_judged() {
+        let (a, b) = (("a/.cargo/config.toml", "paths = ['x']\n"), ("b/Cargo.toml/.cargo/config", "[build"));
+        assert_eq!(judged_in("b", &[], &[a], ""), [""; 0]);
+        assert_eq!(judged_in("B", &[], &[("b/.cargo/config.toml", "paths = ['x']\n")], "").len(), 1, "B may be b");
+        assert_eq!(judged_in("ab", &[], &[a, b], ""), [""; 0]);
+        assert_eq!(judged_in("", &[], &[("home/.cargo/config.toml", "[build")], "").len(), 1, "cargo may run in home");
+        assert_eq!(judged_in("x", &[], &[("home/x/config.toml", REPLACED), ("x/config", REPLACED)], DENY), [""; 0]);
+    }
+
+    #[test]
+    fn two_files_that_name_one_place_are_no_loop() {
+        let (a, b) = (("a/.cargo/config.toml", REPLACED), ("b/.cargo/config.toml", REPLACED));
+        assert_eq!(judged(&[], &[a, b], DENY), [not_allowed("a/.cargo/config.toml"), not_allowed("b/.cargo/config.toml")]);
+        let diamond = "[source.crates-io]\nreplace-with = 'b'\n[source.b]\nreplace-with = 'd'\n[source.d]\nregistry = \
+                       'https://ok.example/index'\n";
+        assert_eq!(judged(&[], &[("a/.cargo/config.toml", diamond), b], DENY), [not_allowed("b/.cargo/config.toml")]);
+    }
+
+    #[test]
+    fn a_relative_place_is_read_from_the_folder_of_its_configuration() {
+        let vendored = "[source.crates-io]\nreplace-with = 'v'\n[source.v]\ndirectory = 'vendor'\n";
+        let found = judged_in("a", &[], &[("a/.cargo/config.toml", vendored)], "");
+        assert!(found[0].contains("leads to the directory a/vendor,"), "{found:?}");
+        let moved = judged_in("a", &[("a/.cargo/config.toml", vendored)], &[(".cargo/config.toml", vendored)], "");
+        assert!(moved[0].contains("leads to the directory vendor,"), "{moved:?}");
+        assert_eq!(based("home/config.toml", "/v"), "/v");
     }
 }
