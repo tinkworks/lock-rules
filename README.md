@@ -71,6 +71,7 @@ lock-rules: 1 change(s), 1 problem(s)
 | `[sources]` | `source-not-allowed`, `git-source-underspecified`, and `unmatched-source` and `unmatched-organization`, at their lint levels |
 | `graph.exclude`, `exclude-dev`, `exclude-unpublished` | What they leave out isn't reported. As in cargo-deny 0.22.2, `exclude = ["a"]` means `a` from crates.io and your own `a`, not one from git or another registry |
 | `bans.wildcards = "deny"` | `can't tell`, if the change may touch a manifest |
+| `[sources]`, for cargo's configuration | `source-not-allowed` for a source replacement, a registry or a `[patch]`; `can't tell` for what else may change where packages come from |
 
 Both files are compared with the base, so only what the change adds counts: a banned version, a skip that is now of no use,
 a repository that isn't allowed, or a duplicate with more uncovered versions than before. If the base has no such file,
@@ -88,6 +89,23 @@ They didn't change if both sides have the same paths with the same contents. Wha
 line on stderr says why: one behind a symlink, a symlink to a folder with manifests or out of the repository, a submodule, an
 `include` in a configuration, or a file that can't be read. Another worktree or clone inside the repository's folder has
 manifests too, so with one there everything on the disk counts as changed; `--head` compares commits only.
+
+cargo's own configuration can change where packages come from while the lockfile stays as it was. So every
+`.cargo/config.toml` and `.cargo/config` in the repository, and the `config.toml` and `config` of a `CARGO_HOME` inside it,
+are read on both sides, also in a folder marked as a cache. What a file sets as it did before isn't reported. A setting
+that the change adds or edits passes only if it does nothing to where packages come from, as in `[build]`, `[alias]`,
+`[profile]`, `[target]` and `[env]`. Otherwise:
+
+- A source replacement (`replace-with` in `[source]`) is judged by where it leads in the end, through every configuration in
+  the repository. A place that `[sources]` doesn't explicitly allow is `source-not-allowed` with `unknown-registry` or
+  `unknown-git` at `deny`, and a `can't tell` at a milder level: the lockfile goes on naming the source it replaces, so
+  cargo-deny never sees it. A `directory` or `local-registry`, or a name that no configuration here defines, is a `can't tell`.
+- A registry in `[registries]` and a `git` or `registry` in `[patch]` are judged at their level, as the lockfile shows them
+  once they are used.
+- `paths`, `include` (whether it changed or not), `net.git-fetch-with-cli`, a proxy, a certificate or `ssh` hosts, an alias
+  that passes `--config`, a key it doesn't know, a file that isn't TOML and a configuration behind a symlink are a `can't tell`.
+
+These lines come once, before those of the lockfiles, and with `--github` on no file.
 
 What can't be told ends in `can't tell` and a reason, and the exit code is 2: run cargo-deny for the answer.
 
@@ -175,7 +193,8 @@ let report = compare(&old, &new, &["syn".to_owned()], &[Kind::Duplicate])?;
 `deny(&old, Some(&Deny::parse(&old_toml)?), &new, &Deny::parse(&new_toml)?, Manifests::Changed)` judges by a cargo-deny
 configuration. Pass `None` if the base had none, and `Manifests::Same` only if it is proven that no
 `Cargo.toml`, `.cargo/config.toml` or `.cargo/config` differs between the two sides. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
-`left` names the checks that are never made here.
+`left` names the checks that are never made here. `cargo_config(&old, &new, &deny)` judges a change to cargo's configuration
+files, given as their paths and texts on each side.
 
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read
 files, run git, print or exit.
@@ -201,9 +220,12 @@ quote any part of the lockfile.
   with a level below `deny`, or that a warning is new where there may have been one before. On the 21 of 31 lockfiles of our repositories that cargo-deny
   could load offline (2026-12-20), with every feature, target and dev-dependency on, it found 7 duplicates of 4 crates that
   cargo-deny didn't, all of crates that cargo locks and nothing turns on, and missed none.
-- `--deny-toml` sees only the manifests in the repository. An edit of these goes unseen: a path dependency outside it, cargo's
-  configuration in your home folder (`~/.cargo/config.toml`), in a folder above the repository, in `CARGO_*` variables or in
-  `--config`, and, for the files on disk, a manifest in a folder marked as a cache (`CACHEDIR.TAG`), as cargo's `target` is.
+- `--deny-toml` sees only the manifests and cargo's configuration in the repository. An edit of these goes unseen: a path
+  dependency outside it, cargo's configuration in your home folder (`~/.cargo/config.toml`), in a folder above the
+  repository, in `CARGO_*` variables or in `--config`, a `CARGO_HOME` in the repository unless `CARGO_HOME` names it where
+  lock-rules runs, and, for the files on disk, a manifest in a folder marked as a cache (`CACHEDIR.TAG`), as cargo's `target`
+  is. A `.cargo` folder, a `CARGO_HOME` and the current folder and those above it count whatever marks them.
+- Without `--deny-toml`, cargo's configuration isn't read: a source replacement leaves the lockfile as it was, and passes.
 - "Locked in 2 versions" doesn't always mean compiled twice: cargo also locks packages that nothing turns on.
   `cargo tree --workspace --all-features --target all -i num-bigint@0.4.8` prints nothing for one that is never built. With
   `cargo tree` on 18 lockfiles of 9 repositories (2026-12-13), 26 of 259 duplicates are never built in two versions

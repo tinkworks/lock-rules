@@ -13,6 +13,7 @@
 //! before left out ([`Change::silent`]).
 #![deny(clippy::arithmetic_side_effects)]
 
+mod cargo;
 mod config;
 mod source;
 
@@ -21,6 +22,7 @@ use std::rc::Rc;
 
 use semver::Version;
 
+pub use cargo::cargo_config;
 pub use config::Deny;
 use config::{Level, PackageSpec, Part, shown};
 use source::{Source, Spec};

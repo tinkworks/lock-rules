@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::thread::JoinHandle;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use lock_rules::{Denied, Deny, Kind, Lock, Manifests, compare, deny, stale};
+use lock_rules::{Denied, Deny, Kind, Lock, Manifests, cargo_config, compare, deny, stale};
 
 #[derive(Parser)]
 #[command(
@@ -126,8 +126,9 @@ fn check_stale(lock: &Path, with: &Path, github: bool) -> anyhow::Result<ExitCod
     Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// The configuration at the base, if it was there, and now, and whether a manifest changed.
-type Policies = (Option<Deny>, Deny, Manifests);
+/// The configuration at the base, if it was there, and now, whether a manifest changed, and what the change to cargo's own
+/// configuration does.
+type Policies = (Option<Deny>, Deny, Manifests, Denied);
 
 fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     // Started first, so that it's ready when the merge base is known: most of git's time here is starting.
@@ -139,7 +140,8 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     // Beside the other one, like everything git is asked here.
     let manifests = cli.deny_toml.as_ref().map(|_| {
         let (start, head) = (start.clone(), cli.head.as_ref().map(|_| head.clone()));
-        std::thread::spawn(move || manifests::same(&start, head.as_deref()))
+        let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        std::thread::spawn(move || manifests::compare(&start, head.as_deref(), home.as_deref()))
     });
     let paths: Vec<&PathBuf> = cli.deny_toml.iter().chain(&cli.lock).collect();
     let files = said_about(files, &sides, &paths)?;
@@ -149,8 +151,9 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
         (Some(path), Some(manifests)) => Some(policies(cli, path, &mut files, &start, &head, manifests)?),
         _ => None,
     };
-    if let Some((_, now, _)) = &policies {
+    if let Some((_, now, _, configured)) = &policies {
         eprintln!("lock-rules: left to cargo-deny: {}", now.left().join(", "));
+        worst = configuration(configured, cli.github);
     }
     for lock in &cli.lock {
         // Both are taken before either is judged, so that the next lockfile starts at its own.
@@ -178,21 +181,47 @@ fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Re
     }
 }
 
-/// Both configurations, and whether the manifests are proven to be the same: whatever isn't counts as changed.
+/// The path and text of each file, borrowed.
+fn texts(files: &[(String, String)]) -> Vec<(&str, &str)> {
+    files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
+}
+
+/// Prints what the change to cargo's own configuration does, which is the same for every lockfile, and gives its exit code.
+fn configuration(found: &Denied, github: bool) -> u8 {
+    let empty = github.then_some(Path::new(""));
+    for (level, lines) in [(Level::Warning, &found.warnings), (Level::Problem, &found.problems), (Level::Problem, &found.unsure)] {
+        for text in lines {
+            println!("{}", finding(level, text, empty));
+        }
+    }
+    let (problems, warnings, unsure) = (found.problems.len(), found.warnings.len(), found.unsure.len());
+    if problems + warnings + unsure > 0 {
+        let warnings = if warnings == 0 { String::new() } else { format!(", {warnings} warning(s)") };
+        let unsure = if unsure == 0 { String::new() } else { format!(", {unsure} it can't tell") };
+        eprintln!("lock-rules: cargo's configuration: {problems} problem(s){warnings}{unsure}");
+    }
+    if unsure > 0 { 2 } else { u8::from(problems > 0) }
+}
+
+/// Both configurations, whether the manifests are proven to be the same, whatever isn't counts as changed, and what the
+/// change to cargo's configuration does.
 fn policies(
     cli: &Cli,
     path: &Path,
     files: &mut &[u8],
     start: &str,
     head: &str,
-    manifests: JoinHandle<anyhow::Result<bool>>,
+    manifests: JoinHandle<manifests::Found>,
 ) -> anyhow::Result<Policies> {
-    let manifests = match manifests.join() {
-        Ok(Ok(true)) => Manifests::Same,
-        Ok(Ok(false)) => Manifests::Changed,
-        unproven => {
-            let why = unproven.map_or_else(|_| "it stopped".into(), |same| same.map_or_else(|e| format!("{e:#}"), |_| String::new()));
-            eprintln!("lock-rules: can't prove that the manifests are the same: {}", harmless(&why));
+    let (same, configs) = match manifests.join() {
+        Ok(found) => (found.same, found.configs),
+        Err(_) => (Err(anyhow!("it stopped")), Err(anyhow!("it stopped"))),
+    };
+    let manifests = match same {
+        Ok(true) => Manifests::Same,
+        Ok(false) => Manifests::Changed,
+        Err(e) => {
+            eprintln!("lock-rules: can't prove that the manifests are the same: {}", harmless(&format!("{e:#}")));
             Manifests::Changed
         }
     };
@@ -200,7 +229,20 @@ fn policies(
     let new = new_side(cli, files, head, path)?;
     let old = old.map(|text| Deny::parse(&text)).transpose();
     let old = old.with_context(|| format!("{} at {start}, the merge base with {}", path.display(), cli.base))?;
-    Ok((old, Deny::parse(&new).with_context(|| format!("{}", path.display()))?, manifests))
+    let now = Deny::parse(&new).with_context(|| format!("{}", path.display()))?;
+    let configured = match configs {
+        Ok(configs) => {
+            let mut found = cargo_config(&texts(&configs.old), &texts(&configs.new), &now).context("cargo's configuration")?;
+            found.unsure.extend(configs.unread.iter().map(|line| harmless(line)));
+            found
+        }
+        Err(e) => {
+            let mut found = Denied::default();
+            found.unsure.push(format!("can't tell what the change does to cargo's configuration: {}", harmless(&format!("{e:#}"))));
+            found
+        }
+    };
+    Ok((old, now, manifests, configured))
 }
 
 /// Prints what changed in one lockfile, and gives its exit code.
@@ -208,7 +250,7 @@ fn judge(cli: &Cli, lock: &Path, old: anyhow::Result<Lock>, new: anyhow::Result<
     let (new, old) = (new?, old?);
     let mut warn: Vec<Kind> = cli.warn.iter().map(|&kind| kind.into()).collect();
     let mut denied = Denied::default();
-    if let Some((before, now, manifests)) = policies {
+    if let Some((before, now, manifests, _)) = policies {
         // These two are the configuration's to judge, by its own exceptions.
         warn.extend([Kind::Duplicate, Kind::Source]);
         denied = deny(&old, before.as_ref(), &new, now, *manifests).with_context(|| format!("{}", lock.display()))?;
@@ -242,13 +284,15 @@ enum Level {
     Problem,
 }
 
-/// A finding as a line to print, or, with a lockfile to put it on, as a GitHub workflow command.
+/// A finding as a line to print, or, with a lockfile to put it on, as a GitHub workflow command. An empty path puts it on
+/// no file.
 fn finding(level: Level, text: &str, github: Option<&Path>) -> String {
     let (mark, name) = match level {
         Level::Warning => ('?', "warning"),
         Level::Problem => ('!', "error"),
     };
     match github {
+        Some(none) if none.as_os_str().is_empty() => format!("::{name} title=lock-rules::{}", escape(text, false)),
         Some(lock) => format!("::{name} file={},title=lock-rules::{}", escape(&lock.display().to_string(), true), escape(text, false)),
         None => format!("{mark} {text}"),
     }

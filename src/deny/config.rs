@@ -11,7 +11,7 @@ use super::source::{Spec, Unread, Url};
 use crate::Error;
 
 /// The longest configuration it reads, in bytes. The largest of 15 of ours has 5 KB.
-const LONGEST: usize = 1 << 20;
+pub(super) const LONGEST: usize = 1 << 20;
 
 /// The most parts of a dotted key, and the most brackets and braces inside each other. cargo-deny has no key of more than 3
 /// parts and nests 4 deep. `toml` stops at 80 nested tables, but each can have a dotted key, which nests once more for each
@@ -133,7 +133,7 @@ pub(super) fn shown(text: &str) -> String {
 }
 
 /// Whether the text nests deeper than any configuration does. The lexer is the one `toml` uses, and doesn't recurse.
-fn too_deep(text: &str) -> bool {
+pub(super) fn too_deep(text: &str) -> bool {
     let (mut dots, mut open) = (0_usize, Vec::new());
     toml_parser::Source::new(text).lex().any(|token| {
         let kind = token.kind();

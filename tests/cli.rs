@@ -818,3 +818,101 @@ fn a_shallow_clone_answers_only_for_the_commits_it_has() {
         assert_eq!(judged(&root.join(&name), &["--base", "HEAD^"]).0, Some(code), "depth {depth}");
     }
 }
+
+/// A repository with one crate from crates.io and a `deny.toml` that denies unknown registries, committed.
+fn configured(name: &str, more: impl Fn(&Path)) -> std::path::PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("configs").join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    let a = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    put(&root, "Cargo.lock", &format!("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n{a}"));
+    put(&root, "Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\na = \"1\"\n");
+    put(&root, "deny.toml", "[sources]\nunknown-registry = \"deny\"\n");
+    more(&root);
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+    root
+}
+
+/// The exit code and what is printed, from the disk and then from commits, after `edit`. `home` is `CARGO_HOME`.
+fn configured_after(root: &Path, home: Option<&str>, edit: impl Fn(&Path)) -> [(Option<i32>, String); 2] {
+    edit(root);
+    let run = |args: &[&str]| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_lock-rules"));
+        run.args(["--deny-toml", "deny.toml"]).args(args).current_dir(root).env_remove("CARGO_HOME");
+        if let Some(home) = home {
+            run.env("CARGO_HOME", root.join(home));
+        }
+        let out = run.output().expect("run lock-rules");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let disk = run(&[]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--allow-empty", "-qm", "two"]);
+    [disk, run(&["--base", "HEAD~1", "--head", "HEAD"])]
+}
+
+const MIRROR: &str = "[source.crates-io]\nreplace-with = \"mirror\"\n[source.mirror]\nregistry = \"https://mirror.example/index\"\n";
+
+fn not_allowed(file: &str) -> String {
+    format!(
+        "! source-not-allowed: detected 'registry' source not explicitly allowed: https://mirror.example/index \
+         (source.crates-io.replace-with in {file})\n"
+    )
+}
+
+#[test]
+fn a_new_cargo_config_beside_a_cache_tag_is_reported() {
+    let root = configured("cache-tag", |_| {});
+    let found = configured_after(&root, None, |root| {
+        put(root, ".cargo/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
+        put(root, ".cargo/config.toml", MIRROR);
+    });
+    let line = not_allowed(".cargo/config.toml");
+    assert_eq!(found, [(Some(1), line.clone()), (Some(1), line)], "from the disk and from commits");
+}
+
+#[test]
+fn a_new_cargo_config_in_a_plain_folder_is_reported() {
+    let vendored = "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n";
+    for (name, file) in [("plain", ".cargo/config.toml"), ("old-name", ".cargo/config"), ("below", "crates/x/.cargo/config.toml")] {
+        let root = configured(name, |_| {});
+        let found = configured_after(&root, None, |root| put(root, file, MIRROR));
+        let line = not_allowed(file);
+        assert_eq!(found, [(Some(1), line.clone()), (Some(1), line)], "{file}");
+        let root = configured(&format!("{name}-vendored"), |_| {});
+        let [(disk, out), (commits, _)] = configured_after(&root, None, |root| put(root, file, vendored));
+        assert_eq!((disk, commits), (Some(2), Some(2)), "{file}");
+        assert!(out.contains("leads to the directory vendor, and the lockfile doesn't show what is in it"), "{out}");
+    }
+}
+
+#[test]
+fn a_tracked_cargo_home_is_read_when_it_is_cargo_home() {
+    let root = configured("cargo-home", |root| put(root, "cargo-home/env", ""));
+    let found = configured_after(&root, Some("cargo-home"), |root| put(root, "cargo-home/config.toml", MIRROR));
+    let line = not_allowed("cargo-home/config.toml");
+    assert_eq!(found, [(Some(1), line.clone()), (Some(1), line)]);
+    let root =
+        configured("cargo-home-tagged", |root| put(root, "cargo-home/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"));
+    let [(disk, _), _] = configured_after(&root, Some("cargo-home"), |root| put(root, "cargo-home/config.toml", MIRROR));
+    assert_eq!(disk, Some(1), "a cache tag doesn't hide it");
+}
+
+#[test]
+fn a_cargo_config_change_that_does_nothing_to_sources_passes() {
+    let root = configured("harmless-config", |root| put(root, ".cargo/config.toml", "[alias]\nc = \"check\"\n"));
+    let found =
+        configured_after(&root, None, |root| put(root, ".cargo/config.toml", "[alias]\nc = \"check --all-targets\"\n[build]\njobs = 4\n"));
+    assert_eq!(found, [(Some(0), String::new()), (Some(0), String::new())]);
+}
+
+#[test]
+fn an_unchanged_cargo_config_is_not_reported() {
+    let root = configured("unchanged-config", |root| {
+        put(root, ".cargo/config.toml", MIRROR);
+        put(root, "cargo-home/config.toml", "paths = [\"../a\"]\n");
+    });
+    let found = configured_after(&root, Some("cargo-home"), |root| put(root, "src/lib.rs", ""));
+    assert_eq!(found, [(Some(0), String::new()), (Some(0), String::new())]);
+}
