@@ -93,9 +93,11 @@ manifests too, so with one there everything on the disk counts as changed; `--he
 cargo's own configuration can change where packages come from while the lockfile stays as it was. So every
 `.cargo/config.toml` and `.cargo/config` in the repository, and the `config.toml` and `config` of a `CARGO_HOME` inside it,
 are read on both sides, also in a folder marked as a cache. Each lockfile is judged by what cargo reads when it runs in the
-lockfile's folder, or in a folder inside it that has a `.cargo` folder: each setting from the nearest file, then those
-above it, then `CARGO_HOME`, and `config` instead of `config.toml` beside it. A file in another workspace's folder doesn't
-count, and a file that moves, or one farther away that counts once a nearer one is gone, is judged where it now counts.
+lockfile's folder, in each folder above it up to the root (cargo reads the configuration of the folder it runs in, so
+`--manifest-path a/Cargo.toml` from the root reads the root's and not `a`'s), or in a folder inside it that has a `.cargo`
+folder: each setting from the nearest file, then those above it, then `CARGO_HOME`, and `config` instead of `config.toml`
+beside it. A file in another workspace's folder doesn't count, and a file that moves, or one farther away that counts once
+a nearer one is gone, is judged where it now counts.
 What cargo takes from the same file as before isn't reported. A setting that the change brings in passes only if it does
 nothing to where packages come from, as in `[build]`, `[alias]`, `[profile]`, `[target]` and `[env]`. Otherwise:
 

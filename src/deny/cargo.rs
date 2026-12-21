@@ -352,9 +352,10 @@ fn judge(found: &mut Found, deny: &Deny, place: &Place, setting: &str, hidden: b
 /// `old` and `new` are cargo's configuration files on each side, as their path and text. Paths start at the repository's root
 /// and have `/` between their parts; `folder` is one too, `""` for the root. They are every `.cargo/config.toml` and
 /// `.cargo/config` of the repository, and the `config.toml` and `config` of the `CARGO_HOME` in the folder `home`. They are
-/// judged as cargo reads them when it runs in `folder`, or in a folder inside it that has a `.cargo` folder: each setting
-/// from the nearest file, then those above it, then `CARGO_HOME`, and in a folder that has both, `config` and not
-/// `config.toml`. A file cargo doesn't read there isn't judged, nor a setting that cargo takes from the same file as it did
+/// judged as cargo reads them when it runs in `folder`, in each folder above it up to the root (as with `--manifest-path`,
+/// since cargo reads the configuration of the folder it runs in), or in a folder inside it that has a `.cargo` folder:
+/// each setting from the nearest file, then those above it, then `CARGO_HOME`, and in a folder that has both, `config` and
+/// not `config.toml`. A file cargo doesn't read there isn't judged, nor a setting that cargo takes from the same file as it did
 /// on the old side.
 ///
 /// A setting that the change brings in passes only if it surely doesn't change where packages come from: `[build]`,
@@ -377,8 +378,10 @@ pub fn cargo_config(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str, ho
         });
         after.push((*path, table));
     }
+    // cargo reads the configuration of the folder it runs in, not the manifest's: `--manifest-path` from a folder above.
+    let above = folder.match_indices('/').map(|(at, _)| &folder[..at]).chain(["", folder]);
     let inside = before.iter().chain(&after).filter_map(|(path, _)| holder(path)).filter(|at| holds(folder, at));
-    let starts: BTreeSet<&str> = inside.chain([folder]).collect();
+    let starts: BTreeSet<&str> = inside.chain(above).collect();
     for start in starts {
         let (was, is) = (chain(&before, start, home), chain(&after, start, home));
         for (path, table) in &is {
@@ -492,7 +495,8 @@ mod tests {
         let split = [(".cargo/config.toml", "[source.crates-io]\nreplace-with = 'mirror'\n")];
         let place = [("ws/.cargo/config.toml", "[source.mirror]\nregistry = 'https://mirror.example/index'\n")];
         let both = [split[0], place[0]];
-        assert_eq!(judged_in("ws", &place, &both, deny).len(), 1, "the place is in a file that didn't change");
+        let found = judged_in("ws", &place, &both, deny);
+        assert_eq!(found.len(), 2, "the place is in a file that didn't change, and isn't in the root's chain: {found:?}");
         let elsewhere = [("ws/.cargo/config.toml", "[source.mirror]\nregistry = 'https://other.example/index'\n")];
         assert_eq!(judged_in("ws", &both, &[split[0], elsewhere[0]], deny).len(), 1, "only the place changed");
         let found = judged_in("ws", &both, &split, deny);
@@ -577,7 +581,20 @@ mod tests {
     fn a_replacement_moved_up_is_new_below() {
         let (a, root) = (("a/.cargo/config.toml", REPLACED), (".cargo/config.toml", REPLACED));
         assert_eq!(judged_in("b", &[a], &[root], DENY), [not_allowed(".cargo/config.toml")]);
-        assert_eq!(judged_in("a", &[a], &[root], DENY), [""; 0], "it leads where it led");
+        let found = judged_in("a", &[a], &[root], DENY);
+        assert_eq!(found, [not_allowed(".cargo/config.toml")], "it leads where it led in a, but now also at the root");
+    }
+
+    #[test]
+    fn a_replacement_above_the_lockfile_counts_since_cargo_may_run_there() {
+        let ok = mirror("ok", "https://ok.example/index");
+        let a = ("a/.cargo/config.toml", ok.as_str());
+        let root = (".cargo/config.toml", REPLACED);
+        let found = judged_in("a", &[a], &[a, root], DENY);
+        assert_eq!(found, [not_allowed(".cargo/config.toml")], "cargo build --manifest-path a/Cargo.toml at the root");
+        let (c, middle) = (("a/b/c/.cargo/config.toml", ok.as_str()), ("a/b/.cargo/config.toml", REPLACED));
+        assert_eq!(judged_in("a/b/c", &[c], &[c, middle], DENY), [not_allowed("a/b/.cargo/config.toml")], "or in a/b");
+        assert_eq!(judged_in("a", &[a, root], &[a, root], DENY), [""; 0], "as it was");
     }
 
     #[test]
