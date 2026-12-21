@@ -3,13 +3,13 @@
 mod manifests;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::thread::JoinHandle;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use lock_rules::{Denied, Deny, Kind, Lock, Manifests, compare, deny, stale};
+use lock_rules::{Denied, Deny, Kind, Lock, Manifests, cargo_config, compare, deny, stale};
 
 #[derive(Parser)]
 #[command(
@@ -126,20 +126,22 @@ fn check_stale(lock: &Path, with: &Path, github: bool) -> anyhow::Result<ExitCod
     Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// The configuration at the base, if it was there, and now, and whether a manifest changed.
-type Policies = (Option<Deny>, Deny, Manifests);
+/// The configuration at the base, if it was there, and now, whether a manifest changed, and cargo's own configuration on
+/// both sides, or a line that says why it can't be judged.
+type Policies = (Option<Deny>, Deny, Manifests, Result<manifests::Configs, String>);
 
 fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     // Started first, so that it's ready when the merge base is known: most of git's time here is starting.
     let mut files = Command::new("git");
     files.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let files = files.spawn().context("start git")?;
-    let (start, head) = merge_base(&cli.base, cli.head.as_deref())?;
+    let (start, head, prefix) = merge_base(&cli.base, cli.head.as_deref())?;
     let sides = if cli.head.is_some() { vec![&start, &head] } else { vec![&start] };
     // Beside the other one, like everything git is asked here.
     let manifests = cli.deny_toml.as_ref().map(|_| {
         let (start, head) = (start.clone(), cli.head.as_ref().map(|_| head.clone()));
-        std::thread::spawn(move || manifests::same(&start, head.as_deref()))
+        let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        std::thread::spawn(move || manifests::compare(&start, head.as_deref(), home.as_deref()))
     });
     let paths: Vec<&PathBuf> = cli.deny_toml.iter().chain(&cli.lock).collect();
     let files = said_about(files, &sides, &paths)?;
@@ -149,7 +151,7 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
         (Some(path), Some(manifests)) => Some(policies(cli, path, &mut files, &start, &head, manifests)?),
         _ => None,
     };
-    if let Some((_, now, _)) = &policies {
+    if let Some((_, now, ..)) = &policies {
         eprintln!("lock-rules: left to cargo-deny: {}", now.left().join(", "));
     }
     for lock in &cli.lock {
@@ -159,7 +161,7 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
         let old = old.and_then(|text| Ok(Lock::parse(&text)?));
         let old = old.with_context(|| format!("{} at {start}, the merge base with {}", lock.display(), cli.base));
         let new = new.and_then(|text| Lock::parse(&text).with_context(|| format!("{}", lock.display())));
-        worst = worst.max(match judge(cli, lock, old, new, policies.as_ref()) {
+        worst = worst.max(match judge(cli, lock, old, new, policies.as_ref(), &prefix) {
             Ok(code) => code,
             Err(e) => {
                 complain(&e, cli.github);
@@ -178,21 +180,30 @@ fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Re
     }
 }
 
-/// Both configurations, and whether the manifests are proven to be the same: whatever isn't counts as changed.
+/// The path and text of each file, borrowed.
+fn texts(files: &[(String, String)]) -> Vec<(&str, &str)> {
+    files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
+}
+
+/// Both configurations, whether the manifests are proven to be the same, whatever isn't counts as changed, and cargo's
+/// configuration on both sides.
 fn policies(
     cli: &Cli,
     path: &Path,
     files: &mut &[u8],
     start: &str,
     head: &str,
-    manifests: JoinHandle<anyhow::Result<bool>>,
+    manifests: JoinHandle<manifests::Found>,
 ) -> anyhow::Result<Policies> {
-    let manifests = match manifests.join() {
-        Ok(Ok(true)) => Manifests::Same,
-        Ok(Ok(false)) => Manifests::Changed,
-        unproven => {
-            let why = unproven.map_or_else(|_| "it stopped".into(), |same| same.map_or_else(|e| format!("{e:#}"), |_| String::new()));
-            eprintln!("lock-rules: can't prove that the manifests are the same: {}", harmless(&why));
+    let (same, configs) = match manifests.join() {
+        Ok(found) => (found.same, found.configs),
+        Err(_) => (Err(anyhow!("it stopped")), Err(anyhow!("it stopped"))),
+    };
+    let manifests = match same {
+        Ok(true) => Manifests::Same,
+        Ok(false) => Manifests::Changed,
+        Err(e) => {
+            eprintln!("lock-rules: can't prove that the manifests are the same: {}", harmless(&format!("{e:#}")));
             Manifests::Changed
         }
     };
@@ -200,18 +211,66 @@ fn policies(
     let new = new_side(cli, files, head, path)?;
     let old = old.map(|text| Deny::parse(&text)).transpose();
     let old = old.with_context(|| format!("{} at {start}, the merge base with {}", path.display(), cli.base))?;
-    Ok((old, Deny::parse(&new).with_context(|| format!("{}", path.display()))?, manifests))
+    let now = Deny::parse(&new).with_context(|| format!("{}", path.display()))?;
+    let configs = configs.map_err(|e| format!("can't tell what the change does to cargo's configuration: {}", harmless(&format!("{e:#}"))));
+    Ok((old, now, manifests, configs))
+}
+
+/// What the change to cargo's own configuration does to the workspace of a lockfile. `prefix` is the current folder's path
+/// from the repository's root.
+fn configured(configs: &Result<manifests::Configs, String>, now: &Deny, prefix: &str, lock: &Path) -> anyhow::Result<Denied> {
+    let mut found = Denied::default();
+    let configs = match configs {
+        Ok(configs) => configs,
+        Err(line) => {
+            found.unsure.push(line.clone());
+            return Ok(found);
+        }
+    };
+    let Some(folder) = workspace(prefix, lock) else {
+        found.unsure.push("can't tell which of cargo's configurations it reads: its path doesn't lead from the current folder to a folder of the repository".into());
+        return Ok(found);
+    };
+    let home = configs.home.as_deref();
+    found = cargo_config(&texts(&configs.old), &texts(&configs.new), &folder, home, now).context("cargo's configuration")?;
+    found.unsure.extend(configs.unread.iter().map(|line| harmless(line)));
+    Ok(found)
+}
+
+/// The folder of a lockfile from the repository's root, if it is a relative path inside it. `prefix` is the current folder's.
+fn workspace(prefix: &str, lock: &Path) -> Option<String> {
+    let mut parts: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
+    for part in lock.parent()?.components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir => drop(parts.pop()?),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Prints what changed in one lockfile, and gives its exit code.
-fn judge(cli: &Cli, lock: &Path, old: anyhow::Result<Lock>, new: anyhow::Result<Lock>, policies: Option<&Policies>) -> anyhow::Result<u8> {
+fn judge(
+    cli: &Cli,
+    lock: &Path,
+    old: anyhow::Result<Lock>,
+    new: anyhow::Result<Lock>,
+    policies: Option<&Policies>,
+    prefix: &str,
+) -> anyhow::Result<u8> {
     let (new, old) = (new?, old?);
     let mut warn: Vec<Kind> = cli.warn.iter().map(|&kind| kind.into()).collect();
     let mut denied = Denied::default();
-    if let Some((before, now, manifests)) = policies {
+    if let Some((before, now, manifests, configs)) = policies {
         // These two are the configuration's to judge, by its own exceptions.
         warn.extend([Kind::Duplicate, Kind::Source]);
         denied = deny(&old, before.as_ref(), &new, now, *manifests).with_context(|| format!("{}", lock.display()))?;
+        let mut configured = configured(configs, now, prefix, lock)?;
+        denied.problems.append(&mut configured.problems);
+        denied.warnings.append(&mut configured.warnings);
+        denied.unsure.append(&mut configured.unsure);
     }
     let mut report = compare(&old, &new, &cli.allow_duplicate, &warn).with_context(|| format!("{}", lock.display()))?;
     report.warnings.append(&mut denied.warnings);
@@ -242,13 +301,15 @@ enum Level {
     Problem,
 }
 
-/// A finding as a line to print, or, with a lockfile to put it on, as a GitHub workflow command.
+/// A finding as a line to print, or, with a lockfile to put it on, as a GitHub workflow command. An empty path puts it on
+/// no file.
 fn finding(level: Level, text: &str, github: Option<&Path>) -> String {
     let (mark, name) = match level {
         Level::Warning => ('?', "warning"),
         Level::Problem => ('!', "error"),
     };
     match github {
+        Some(none) if none.as_os_str().is_empty() => format!("::{name} title=lock-rules::{}", escape(text, false)),
         Some(lock) => format!("::{name} file={},title=lock-rules::{}", escape(&lock.display().to_string(), true), escape(text, false)),
         None => format!("{mark} {text}"),
     }
@@ -268,16 +329,16 @@ fn escape(text: &str, property: bool) -> String {
 
 /// The commit where `base` and the new side split, and the new side's commit. Without `head`, the new side is the file on
 /// disk, which during a merge also has what is being merged.
-fn merge_base(base: &str, head: Option<&str>) -> anyhow::Result<(String, String)> {
+fn merge_base(base: &str, head: Option<&str>) -> anyhow::Result<(String, String, String)> {
     let new = head.unwrap_or("HEAD");
     // git reads a missing side as HEAD, a leading dash as an option, and splits the range at its first `..`.
     let plain = !base.is_empty() && !new.is_empty() && !base.starts_with('-') && !base.contains("..");
     ensure!(plain, "{base:?} and {new:?} don't name two commits");
     let range = format!("{base}...{new}");
-    let out = said(&git(&["rev-parse", "--is-shallow-repository", "--git-path", "MERGE_HEAD", &range, "--"])?)?;
+    let out = said(&git(&["rev-parse", "--is-shallow-repository", "--git-path", "MERGE_HEAD", "--show-prefix", &range, "--"])?)?;
     let lines: Vec<&str> = out.lines().collect();
     let odd = || format!("git rev-parse {range} printed {out:?}");
-    let [shallow, merging, new_tip, base_tip, found @ .., "--"] = &lines[..] else { bail!(odd()) };
+    let [shallow, merging, prefix, new_tip, base_tip, found @ .., "--"] = &lines[..] else { bail!(odd()) };
     // Two commits, then each merge base after a `^`. A side that isn't one commit can print something else.
     ensure!([new_tip, base_tip].iter().all(|tip| tip.bytes().all(|b| b.is_ascii_hexdigit())), odd());
     let found: Option<Vec<String>> = found.iter().map(|line| line.strip_prefix('^').map(str::to_owned)).collect();
@@ -299,7 +360,7 @@ fn merge_base(base: &str, head: Option<&str>) -> anyhow::Result<(String, String)
         let sure = tips.lines().any(|tip| tip == found);
         ensure!(sure, "a shallow clone can't tell where {base} and {new} split; fetch the full history");
     }
-    Ok((found, (*new_tip).to_owned()))
+    Ok((found, (*new_tip).to_owned(), prefix.trim_end_matches('/').to_owned()))
 }
 
 /// What `git cat-file --batch` says about each file at each commit.
@@ -371,6 +432,17 @@ mod tests {
         assert_eq!(finding(Level::Problem, "a: x", None), "! a: x");
         assert_eq!(finding(Level::Warning, "a: x", lock), "::warning file=Cargo.lock,title=lock-rules::a: x");
         assert_eq!(finding(Level::Problem, "a: x", lock), "::error file=Cargo.lock,title=lock-rules::a: x");
+    }
+
+    #[test]
+    fn a_lockfile_is_in_its_folder_from_the_root() {
+        let at = |prefix, lock: &str| workspace(prefix, Path::new(lock));
+        assert_eq!(at("", "Cargo.lock").as_deref(), Some(""));
+        assert_eq!(at("", "./b/Cargo.lock").as_deref(), Some("b"));
+        assert_eq!(at("a/b", "../c/Cargo.lock").as_deref(), Some("a/c"));
+        assert_eq!(at("a", "Cargo.lock").as_deref(), Some("a"));
+        assert_eq!(at("", "../Cargo.lock"), None, "outside the repository");
+        assert_eq!(at("", "/r/Cargo.lock"), None);
     }
 
     #[test]

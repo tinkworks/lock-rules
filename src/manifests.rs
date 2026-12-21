@@ -15,12 +15,16 @@
 //! diff` would answer by the user's settings: `diff.relative`, pathspec variables, attributes, what the index assumes.
 //!
 //! On the disk every file counts, also one that git ignores, as cargo reads it all the same. Only a folder that is marked as a
-//! cache, such as cargo's `target`, is left out. A file's mode doesn't count: cargo reads the same bytes.
+//! cache, such as cargo's `target`, is left out, but never a `.cargo` folder, the current folder or one above it, or a
+//! `CARGO_HOME`: cargo reads its configuration there whatever marks it. A file's mode doesn't count: cargo reads the same bytes.
+//!
+//! The same lists give the texts of cargo's configuration on both sides, for [`lock_rules::cargo_config`]: every
+//! `.cargo/config.toml` and `.cargo/config`, and the `config.toml` and `config` of a `CARGO_HOME` inside the repository.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -31,9 +35,60 @@ const CACHE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 /// What a configuration with an `include` holds: the key, or an escape that can spell it.
 const INCLUDES: &[&str] = &["include", "\\u", "\\U", "\\x"];
 
+/// Where cargo reads its configuration besides `.cargo` folders, and where a cache mark doesn't hide it. Paths start at the
+/// repository's root, without a `/` at the end.
+#[derive(Default, Clone)]
+struct Names {
+    /// A `CARGO_HOME` inside the repository.
+    home: Option<String>,
+    /// The current folder, on the disk.
+    here: Option<String>,
+}
+
+impl Names {
+    /// Whether cargo reads a file with this path as its configuration.
+    fn config(&self, path: &str) -> bool {
+        let (folder, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let home = self.home.as_deref() == Some(folder) && (is(path, "config.toml") || is(path, "config"));
+        home || is_manifest(path) && !is(path, "Cargo.toml")
+    }
+
+    fn manifest(&self, path: &str) -> bool {
+        is_manifest(path) || self.config(path)
+    }
+
+    /// Whether a folder is one that cargo reads a configuration in, or on the way to one, whatever marks it as a cache.
+    fn kept(&self, folder: &str) -> bool {
+        let within = |to: &String| to == folder || to.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
+        is(folder, ".cargo") || self.home.iter().chain(&self.here).any(within)
+    }
+}
+
+/// cargo's configuration on both sides, as paths and texts.
+#[derive(Default)]
+pub(crate) struct Configs {
+    pub(crate) old: Vec<(String, String)>,
+    pub(crate) new: Vec<(String, String)>,
+    /// What can't be judged, as lines that say why.
+    pub(crate) unread: Vec<String>,
+    /// The folder of a `CARGO_HOME` inside the repository.
+    pub(crate) home: Option<String>,
+}
+
+/// Whether the manifests are proven to be the same, or why that can't be proven, and cargo's configuration on both sides.
+pub(crate) struct Found {
+    pub(crate) same: anyhow::Result<bool>,
+    pub(crate) configs: anyhow::Result<Configs>,
+}
+
 /// The files of one side. Paths start at the repository's root and have `/` between their parts.
 #[derive(Default)]
 struct Side {
+    names: Names,
+    /// The repository's folder, for the files on the disk.
+    root: Option<PathBuf>,
+    /// Why the manifests can't be proven the same, for this side alone.
+    doubts: Vec<String>,
     /// Each with its blob id.
     manifests: BTreeMap<String, String>,
     /// Each with where it leads, as written.
@@ -41,19 +96,53 @@ struct Side {
     others: BTreeSet<String>,
 }
 
-/// Whether the manifests are proven to be the same at `start` and at `head`, or on the disk without one. An error says why
-/// that can't be proven.
-pub(crate) fn same(start: &str, head: Option<&str>) -> anyhow::Result<bool> {
+/// Whether the manifests are proven to be the same at `start` and at `head`, or on the disk without one, and cargo's
+/// configuration on both. `home` is `CARGO_HOME`, which counts if it is inside the repository.
+pub(crate) fn compare(start: &str, head: Option<&str>, home: Option<&Path>) -> Found {
+    match sides(start, head, home) {
+        Ok((old, new)) => Found { same: same(&old, &new), configs: configs(&old, &new) },
+        Err(e) => Found { configs: Err(anyhow!("{e:#}")), same: Err(e) },
+    }
+}
+
+fn sides(start: &str, head: Option<&str>, home: Option<&Path>) -> anyhow::Result<(Side, Side)> {
+    let mut names = Names::default();
+    let mut root = None;
+    if head.is_none() || home.is_some() {
+        let out =
+            String::from_utf8(git(&["rev-parse", "--show-toplevel", "--show-prefix"], "")?).context("the repository's path isn't UTF-8")?;
+        let mut lines = out.lines();
+        let (top, prefix) = (lines.next().context("git rev-parse printed nothing")?, lines.next().unwrap_or_default());
+        names.here = head.is_none().then(|| prefix.trim_end_matches('/').to_owned());
+        names.home = home.and_then(|home| inside(Path::new(top), home));
+        root = Some(PathBuf::from(top));
+    }
     // Side by side, since starting git is most of the time.
     let (old, new) = std::thread::scope(|scope| {
-        let new = scope.spawn(|| head.map_or_else(disk, tree));
-        (tree(start), new.join())
+        let new = scope.spawn(|| match head {
+            Some(head) => tree(head, &names),
+            None => disk(root.as_deref().unwrap_or(Path::new(".")), &names),
+        });
+        (tree(start, &names), new.join())
     });
-    let (old, new) = (old?, new.map_err(|_| anyhow!("reading the new side stopped"))??);
+    Ok((old?, new.map_err(|_| anyhow!("reading the new side stopped"))??))
+}
+
+/// A folder's path from the repository's root, if it is inside it.
+fn inside(root: &Path, folder: &Path) -> Option<String> {
+    let (root, folder) = (root.canonicalize().ok()?, folder.canonicalize().ok()?);
+    Some(folder.strip_prefix(root).ok()?.to_str()?.to_owned())
+}
+
+/// Whether the manifests are proven to be the same on both sides. An error says why that can't be proven.
+fn same(old: &Side, new: &Side) -> anyhow::Result<bool> {
+    if let Some(doubt) = old.doubts.iter().chain(&new.doubts).next() {
+        bail!("{doubt}");
+    }
     if old.manifests != new.manifests {
         return Ok(false);
     }
-    for side in [&old, &new] {
+    for side in [old, new] {
         if let Some((path, to)) = side.links.iter().find(|(path, to)| side.may_lead(path, to)) {
             bail!("{path} is a link to {to}");
         }
@@ -66,10 +155,34 @@ pub(crate) fn same(start: &str, head: Option<&str>) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// cargo's configuration on both sides. A configuration behind a link on the new side can't be judged.
+fn configs(old: &Side, new: &Side) -> anyhow::Result<Configs> {
+    let mut found = Configs { old: old.configs()?, new: new.configs()?, unread: Vec::new(), home: new.names.home.clone() };
+    for (path, to) in &new.links {
+        if new.names.config(path) || is(path, ".cargo") || new.names.home.as_ref() == Some(path) {
+            found.unread.push(format!("can't tell: {path} is a link to {to}, and cargo reads its configuration through it"));
+        }
+    }
+    Ok(found)
+}
+
 impl Side {
+    /// The path and text of each configuration.
+    fn configs(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let (paths, ids): (Vec<&String>, Vec<&str>) =
+            self.manifests.iter().filter(|(path, _)| self.names.config(path)).map(|(path, id)| (path, id.as_str())).unzip();
+        let texts = match &self.root {
+            Some(root) => {
+                paths.iter().map(|path| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"))).collect()
+            }
+            None => contents(&ids),
+        };
+        Ok(paths.into_iter().cloned().zip(texts?).collect())
+    }
+
     /// Whether cargo may find a manifest behind a link.
     fn may_lead(&self, path: &str, to: &str) -> bool {
-        if is_manifest(path) || is(path, ".cargo") || to.starts_with('/') {
+        if self.names.manifest(path) || is(path, ".cargo") || to.starts_with('/') {
             return true;
         }
         let mut at: Vec<&str> = path.split('/').collect();
@@ -108,18 +221,19 @@ fn is_manifest(path: &str) -> bool {
 }
 
 /// The files of a commit.
-fn tree(commit: &str) -> anyhow::Result<Side> {
+fn tree(commit: &str, names: &Names) -> anyhow::Result<Side> {
     let list = git(&["ls-tree", "-r", "-z", "--full-tree", commit], "")?;
-    let (mut side, mut links) = (Side::default(), Vec::new());
+    let (mut side, mut links) = (Side { names: names.clone(), ..Side::default() }, Vec::new());
     for entry in list.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
         let entry = std::str::from_utf8(entry).context("a path isn't UTF-8")?;
         let (what, path) = entry.split_once('\t').with_context(|| format!("git ls-tree printed {entry:?}"))?;
         let [mode, kind, id] = what.split(' ').collect::<Vec<_>>()[..] else { bail!("git ls-tree printed {entry:?}") };
         match (mode, kind) {
             ("120000", "blob") => links.push((path, id)),
-            (_, "blob") if is_manifest(path) => drop(side.manifests.insert(path.into(), id.into())),
+            (_, "blob") if names.manifest(path) => drop(side.manifests.insert(path.into(), id.into())),
             (_, "blob") => drop(side.others.insert(path.into())),
-            (_, "commit") => bail!("{path} is a submodule"),
+            // cargo doesn't read the configuration in one unless it runs there, and then that is the repository.
+            (_, "commit") => side.doubts.push(format!("{path} is a submodule")),
             _ => bail!("git ls-tree printed {entry:?}"),
         }
     }
@@ -128,11 +242,10 @@ fn tree(commit: &str) -> anyhow::Result<Side> {
     Ok(side)
 }
 
-/// The files on the disk, in the whole repository that the current folder is in.
-fn disk() -> anyhow::Result<Side> {
-    let root = String::from_utf8(git(&["rev-parse", "--show-toplevel"], "")?).context("the repository's path isn't UTF-8")?;
-    let root = Path::new(root.strip_suffix('\n').unwrap_or(&root));
-    let (mut side, mut manifests) = (Side::default(), Vec::new());
+/// The files on the disk, in the whole repository at `root`.
+fn disk(root: &Path, names: &Names) -> anyhow::Result<Side> {
+    let mut side = Side { names: names.clone(), root: Some(root.to_owned()), ..Side::default() };
+    let mut manifests = Vec::new();
     let mut folders = vec![String::new()];
     while let Some(folder) = folders.pop() {
         let unread = || format!("read the folder {:?}", if folder.is_empty() { "." } else { &folder });
@@ -145,15 +258,15 @@ fn disk() -> anyhow::Result<Side> {
             let (path, at) = (format!("{folder}{name}"), entry.path());
             let kind = entry.file_type().with_context(|| format!("read {path}"))?;
             if kind.is_dir() {
-                if !is_cache(&at) {
+                if names.kept(&path) || !is_cache(&at) {
                     folders.push(path + "/");
                 }
             } else if kind.is_symlink() {
-                let named = is_manifest(&path) || is(&path, ".cargo");
-                if !named && at.is_file() {
+                let read = names.manifest(&path) || is(&path, ".cargo");
+                if !read && at.is_file() {
                     // Also if that file is outside the repository: cargo reads none by this name.
                     side.others.insert(path);
-                } else if named || !is_cache(&at) {
+                } else if read || !is_cache(&at) {
                     let to = std::fs::read_link(&at).with_context(|| format!("read the link {path}"))?;
                     let to = to
                         .into_os_string()
@@ -161,7 +274,7 @@ fn disk() -> anyhow::Result<Side> {
                         .map_err(|to| anyhow!("{path} is a link to {}, which isn't UTF-8", to.display()))?;
                     side.links.push((path, to));
                 }
-            } else if is_manifest(&path) {
+            } else if names.manifest(&path) {
                 // git is given one path per line. It would wait for ever on a pipe.
                 ensure!(kind.is_file() && !path.contains(['\n', '\r']), "{path:?} isn't a file git can be asked for");
                 manifests.push(path);
@@ -243,7 +356,7 @@ mod tests {
     fn only_a_link_that_surely_leads_to_no_manifest_is_harmless() {
         let others = ["README.md", "docs/a", "docs/b/c", "app-x/a"].map(str::to_owned).into();
         let manifests = [("app/Cargo.toml".to_owned(), String::new())].into();
-        let side = Side { manifests, others, links: Vec::new() };
+        let side = Side { manifests, others, ..Side::default() };
         for (path, to) in [("x", "README.md"), ("x", "./docs"), ("app/x", "../docs/b/"), ("docs/b/x", "../../README.md"), ("x", "app-x")] {
             assert!(!side.may_lead(path, to), "{path} -> {to}");
         }
