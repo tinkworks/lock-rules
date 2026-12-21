@@ -1,7 +1,7 @@
 [package]
 name = "lock-rules"
 description = "Shows what a change did to Cargo.lock, and fails on the parts that need a person."
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 rust-version = "1.99"
 license = "FSL-1.1-ALv2"
