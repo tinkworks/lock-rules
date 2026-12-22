@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use semver::Version;
+
 use crate::Error;
 use crate::diff::{Lock, readable};
 
@@ -31,19 +33,17 @@ fn own(lock: &Lock) -> BTreeMap<&str, Vec<usize>> {
 
 /// Cargo's caret rule: versions with the same key are compatible. A pre-release counts as its release:
 /// `1.0.0-rc.1` in a manifest accepts both `1.0.0-rc.2` and `1.0.0`.
-fn class(version: &str) -> Result<String, Error> {
-    let odd = || Error(format!("{version:?} isn't a version"));
-    let numbers = version.split(['+', '-']).next().unwrap_or(version);
-    let parts: Vec<u64> = numbers.split('.').map(str::parse).collect::<Result<_, _>>().map_err(|_| odd())?;
-    let [major, minor, patch] = parts[..] else { return Err(odd()) };
-    Ok(match (major, minor) {
-        (0, 0) => format!("0.0.{patch}"),
-        (0, _) => format!("0.{minor}"),
-        _ => major.to_string(),
+fn class(version: &str) -> Option<(u64, u64, u64)> {
+    // `Lock::parse` takes only text that is a version.
+    let v = Version::parse(version).ok()?;
+    Some(match (v.major, v.minor) {
+        (0, 0) => (0, 0, v.patch),
+        (0, minor) => (0, minor, 0),
+        (major, _) => (major, 0, 0),
     })
 }
 
-fn classes(versions: &BTreeSet<&str>) -> Result<BTreeSet<String>, Error> {
+fn classes(versions: &BTreeSet<&str>) -> BTreeSet<Option<(u64, u64, u64)>> {
     versions.iter().map(|v| class(v)).collect()
 }
 
@@ -62,8 +62,8 @@ pub struct Stale {
 ///
 /// The problems call the first one `with_name`, as it is given: a line break in it would end up in them.
 ///
-/// Fails if the lockfiles share no crate of yours or have several of one name, if a version can't be read, or if an entry
-/// in a package's `dependencies` matches no package, or several, or if the problems would hold more than 4 MB of text.
+/// Fails if the lockfiles share no crate of yours or have several of one name, if an entry in a package's
+/// `dependencies` matches no package, or several, or if the problems would hold more than 4 MB of text.
 pub fn stale(lock: &Lock, with: &Lock, with_name: &str) -> Result<Stale, Error> {
     let (here, there) = (own(lock), own(with));
     let (edges, with_edges) = (lock.dependencies()?, with.dependencies()?);
@@ -93,7 +93,7 @@ pub fn stale(lock: &Lock, with: &Lock, with_name: &str) -> Result<Stale, Error> 
                 continue;
             }
             // A version only `with` has says nothing, like a dependency only it has.
-            if !classes(&versions)?.is_subset(&classes(&other)?) {
+            if !classes(&versions).is_subset(&classes(&other)) {
                 let join = |v: &BTreeSet<&str>| v.iter().copied().collect::<Vec<_>>().join(", ");
                 problems.push(format!("{name}: {dep} {} here, {} in {with_name}", join(&versions), join(&other)));
             }
@@ -217,6 +217,16 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_may_hold_a_hash() {
+        let deps = &["a 0.1.0 (git+https://h/a?branch=we#ird)", "a 0.1.0 (git+https://h/a?branch=main)"][..];
+        let copies = |version| {
+            [("a", version, "git+https://h/a?branch=we#ird#abc", &[][..]), ("a", version, "git+https://h/a?branch=main#abc", &[])]
+        };
+        let here = [&[("core", "0.1.0", "", deps)][..], &copies("0.1.0")].concat();
+        assert_eq!(run(&here, &here), [""; 0]);
+    }
+
+    #[test]
     fn problems_come_in_crate_name_order() {
         let here = [("b", "0.1.0", "", &[][..]), ("a", "0.1.0", "", &[])];
         let with = [("b", "0.2.0", "", &[][..]), ("a", "0.2.0", "", &[])];
@@ -224,12 +234,10 @@ mod tests {
     }
 
     #[test]
-    fn no_shared_crate_a_bad_version_or_an_unresolved_entry_cannot_be_compared() {
+    fn no_shared_crate_or_an_unresolved_entry_cannot_be_compared() {
         let a = lock(&[("a", "0.1.0", "", &[])]);
         let b = lock(&[("b", "0.1.0", "", &[]), ("a", "0.1.0", REGISTRY, &[])]);
         assert!(stale(&a, &b, "x").unwrap_err().to_string().contains("no crate"));
-        let bad = |v| lock(&[("core", "0.1.0", "", &["a"][..]), ("a", v, REGISTRY, &[])]);
-        assert!(stale(&bad("1.0"), &bad("1.0.0"), "x").is_err());
         let dangling = lock(&[("core", "0.1.0", "", &["zz"])]);
         assert!(stale(&dangling, &a, "x").is_err());
         assert!(stale(&a, &dangling, "x").is_err());

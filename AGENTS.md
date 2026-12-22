@@ -6,6 +6,7 @@ Shows what a change did to Cargo.lock, and fails on the parts that need a person
 
 - `src/lib.rs`: the public API, for tools that call this crate. Text in, answer out: no git, files or printing.
 - `src/diff.rs`: parses lockfiles and compares them.
+- `src/above.rs`: which direct dependencies each package hangs from, for all of them in a few passes.
 - `src/stale.rs`: finds where a second workspace's lockfile is out of step with the first.
 - `src/deny.rs`: judges a change by a cargo-deny configuration. `src/deny/config.rs` reads the `deny.toml`, `src/deny/source.rs`
   compares URLs. `tests/cargo_deny.rs` holds it against cargo-deny. A new cargo-deny version in `ci.yml` (two places) can change
@@ -30,6 +31,8 @@ is a "can't tell", never a pass: that includes whether a crate that was locked b
 - No `unsafe`.
 - What is `pub` in the library is a promise. Breaking it needs the middle version number raised. CI compares a new
   version with the last release, but doesn't notice a changed type: look for that yourself.
+- `tests/cargo.rs` holds the reading of a lockfile against cargo's own: cargo writes some, and what it refuses must be
+  refused here.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary, `tests/library.rs` uses only the public API.
   Tests write only under `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.

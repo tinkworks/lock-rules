@@ -1,16 +1,28 @@
 //! Reads lockfiles and compares them.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use semver::Version;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::Error;
+use crate::above::{Above, SHOWN};
+
+/// crates.io, as a lockfile names it.
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 #[derive(Deserialize)]
 struct File {
-    version: u32,
+    /// Absent in versions 1 and 2.
+    version: Option<u32>,
     #[serde(default)]
     package: Vec<Package>,
+    /// Two tables that cargo wrote before version 3, and still reads in any version.
+    root: Option<IgnoredAny>,
+    #[serde(default)]
+    metadata: HashMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +36,9 @@ pub(crate) struct Package {
     dependencies: Vec<String>,
 }
 
+/// How a package came to be locked, from the dependents of each package and what is above them.
+type How = fn(&Lock, &[Vec<usize>], &Above, usize) -> Option<String>;
+
 /// Every version of a crate, each with where it comes from and its checksum.
 type Versions = BTreeMap<(String, Option<String>), Option<String>>;
 
@@ -34,6 +49,8 @@ pub struct Lock {
     /// The packages of each name, by version. A name can have thousands of versions in a crafted file.
     by_name: HashMap<String, BTreeMap<String, Vec<usize>>>,
     pub(crate) packages: Vec<Package>,
+    /// For each package.
+    pub(crate) versions: Vec<Version>,
     /// For each package, where its name comes in name order: much faster to sort by than the name.
     rank: Vec<usize>,
 }
@@ -67,6 +84,10 @@ impl Lock {
     ///
     /// Fails if a package's name or version is longer than 128 bytes: a finding repeats names, and real ones are far shorter.
     ///
+    /// Fails if a package has no name or a version that isn't one, or is listed twice: cargo refuses such a file, or drops the
+    /// package. Fails if there is a `[root]` package or a checksum in `[metadata]`, which cargo no longer writes but still
+    /// obeys: the first could hide a package, and the second makes it ignore every checksum.
+    ///
     /// Fails if a package's name, version or source holds a control character or `##[`, which could forge output wherever it
     /// is printed. Other text passes, so see the [crate's page](crate) before printing a name.
     pub fn parse(text: &str) -> Result<Self, Error> {
@@ -75,11 +96,24 @@ impl Lock {
         }
         let file: File = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
         // Versions 1 and 2 keep checksums elsewhere, so a changed one would go unseen.
-        if !matches!(file.version, 3 | 4) {
-            return Err(Error(format!("lockfile version {} isn't supported (3 and 4 are)", file.version)));
+        match file.version {
+            Some(3 | 4) => {}
+            Some(version) => return Err(Error(format!("lockfile version {version} isn't supported (3 and 4 are)"))),
+            None => {
+                let why = "the lockfile has no `version` line, so it is in cargo's old format, 1 or 2 (3 and 4 are supported)";
+                return Err(Error(format!("{why}: `cargo generate-lockfile` writes a new one, and updates the dependencies too")));
+            }
+        }
+        if file.root.is_some() {
+            return Err(Error("the lockfile holds a [root] package, which cargo doesn't write in version 3 or 4".into()));
+        }
+        if let Some(key) = file.metadata.keys().find(|key| key.starts_with("checksum ")) {
+            let start: String = key.chars().take(LONGEST).collect();
+            return Err(Error(format!("[metadata] holds {start:?}, which makes cargo ignore every checksum in the lockfile")));
         }
         let mut crates: BTreeMap<String, Versions> = BTreeMap::new();
         let mut by_name: HashMap<String, BTreeMap<String, Vec<usize>>> = HashMap::new();
+        let mut parsed = Vec::with_capacity(file.package.len());
         for (i, p) in file.package.iter().enumerate() {
             for (what, text) in [("name", &p.name), ("version", &p.version)] {
                 if text.len() > LONGEST {
@@ -94,12 +128,21 @@ impl Lock {
                     return Err(Error(format!("package {:?}: {text:?} holds a control character or a GitHub command", p.name)));
                 }
             }
-            crates.entry(p.name.clone()).or_default().insert((p.version.clone(), p.source.clone()), p.checksum.clone());
+            if p.name.is_empty() {
+                return Err(Error(format!("a package of version {:?} has no name", p.version)));
+            }
+            let bad = |e| Error(format!("the version of package {:?} isn't one: {:?}: {e}", p.name, p.version));
+            parsed.push(Version::parse(&p.version).map_err(bad)?);
+            let versions = crates.entry(p.name.clone()).or_default();
+            if versions.insert((p.version.clone(), p.source.clone()), p.checksum.clone()).is_some() {
+                let from = p.source.as_ref().map_or(String::new(), |source| format!(" from {source}"));
+                return Err(Error(format!("package {:?} {}{from} is listed twice", p.name, p.version)));
+            }
             by_name.entry(p.name.clone()).or_default().entry(p.version.clone()).or_default().push(i);
         }
         let ranks: HashMap<&str, usize> = crates.keys().enumerate().map(|(rank, name)| (name.as_str(), rank)).collect();
         let rank = file.package.iter().map(|p| ranks[p.name.as_str()]).collect();
-        Ok(Self { crates, by_name, packages: file.package, rank })
+        Ok(Self { crates, by_name, packages: file.package, versions: parsed, rank })
     }
 
     fn sources(&self) -> BTreeSet<&str> {
@@ -149,55 +192,44 @@ impl Lock {
     }
 
     /// How a package came in: `direct` if one of our own crates depends on it, else the direct dependencies above it.
-    fn via(&self, found: &[Vec<usize>], package: usize) -> Option<String> {
-        let names = self.reach(found, package)?;
-        Some(if names.is_empty() { "direct".into() } else { format!("via {}", cut(&names)) })
+    fn via(&self, _: &[Vec<usize>], above: &Above, package: usize) -> Option<String> {
+        if above.direct(package) { Some("direct".into()) } else { self.above_it(above, package) }
     }
 
     /// Who holds a package: `direct`, or the crates right above it and the direct dependencies above those.
-    fn holders(&self, found: &[Vec<usize>], package: usize) -> Option<String> {
-        let names = self.reach(found, package)?;
-        if names.is_empty() {
-            return Some("direct".into());
+    fn holders(&self, found: &[Vec<usize>], above: &Above, package: usize) -> Option<String> {
+        let via = self.via(found, above, package)?;
+        if above.direct(package) {
+            return Some(via);
         }
-        let mut above: Vec<&Package> = found[package].iter().map(|&d| &self.packages[d]).collect();
-        above.sort_by_cached_key(|p| (&p.name, order(&p.version)));
+        let mut holders: Vec<&Package> = found[package].iter().map(|&d| &self.packages[d]).collect();
+        holders.sort_by_cached_key(|p| (&p.name, order(&p.version)));
         // With its version if there are several, as in the lockfile: they are often why this crate has several.
         let several = |p: &Package| self.crates.get(&p.name).is_some_and(|versions| versions.len() > 1);
-        let mut above: Vec<String> =
-            above.into_iter().map(|p| if several(p) { format!("{} {}", p.name, p.version) } else { p.name.clone() }).collect();
-        above.dedup();
-        let above: Vec<&str> = above.iter().map(String::as_str).collect();
-        let via = format!("via {}", cut(&names));
-        Some(if above == names { via } else { format!("needed by {}, {via}", cut(&above)) })
+        // The same names as in `via` say nothing new: as many of them, each direct.
+        let all_direct = found[package].iter().all(|&d| above.direct(d) && !several(&self.packages[d]));
+        let mut holders: Vec<String> =
+            holders.into_iter().map(|p| if several(p) { format!("{} {}", p.name, p.version) } else { p.name.clone() }).collect();
+        holders.dedup();
+        if all_direct && holders.len() == above.names(package).0 {
+            return Some(via);
+        }
+        let holders: Vec<&str> = holders.iter().map(String::as_str).collect();
+        Some(format!("needed by {}, {via}", cut(&holders)))
     }
 
-    /// `None` if our own crate, or nothing of ours reaches the package; no names if it is direct.
-    fn reach(&self, found: &[Vec<usize>], package: usize) -> Option<Vec<&str>> {
-        let own = |i: usize| self.packages[i].source.is_none();
-        if own(package) {
-            return None;
-        }
-        if found[package].iter().any(|&d| own(d)) {
-            return Some(vec![]);
-        }
-        let (mut direct, mut seen, mut todo) = (Vec::new(), vec![false; self.packages.len()], vec![package]);
-        seen[package] = true;
-        while let Some(i) = todo.pop() {
-            for &d in &found[i] {
-                if own(d) && !own(i) && direct.last() != Some(&i) {
-                    direct.push(i);
-                }
-                // Past our own crates too: one can patch a crate that a published one depends on.
-                if !seen[d] {
-                    seen[d] = true;
-                    todo.push(d);
-                }
-            }
-        }
-        direct.sort_unstable_by_key(|&i| self.rank[i]);
-        direct.dedup_by_key(|i| self.rank[*i]);
-        (!direct.is_empty()).then(|| direct.into_iter().map(|i| self.packages[i].name.as_str()).collect())
+    /// What is above each package.
+    fn above(&self, found: &[Vec<usize>]) -> Above {
+        let own: Vec<bool> = self.packages.iter().map(|p| p.source.is_none()).collect();
+        Above::new(found, &own, &self.rank)
+    }
+
+    /// The direct dependencies above a package, as `via a, b, c and 2 more`. `None` if our own crate, or nothing of ours
+    /// reaches the package.
+    fn above_it(&self, above: &Above, package: usize) -> Option<String> {
+        let (count, first) = above.names(package);
+        let names: Vec<&str> = first.iter().map(|&i| self.packages[i].name.as_str()).collect();
+        (count > 0 && self.packages[package].source.is_some()).then(|| format!("via {}", listed(&names, count)))
     }
 
     /// The package with this name, version and source.
@@ -208,10 +240,13 @@ impl Lock {
 
 /// Sorted names, cut after three to `and N more`.
 pub(crate) fn cut(names: &[&str]) -> String {
-    match names {
-        [a, b, c, rest @ ..] if !rest.is_empty() => format!("{a}, {b}, {c} and {} more", rest.len()),
-        names => names.join(", "),
-    }
+    listed(&names[..names.len().min(SHOWN)], names.len())
+}
+
+/// The first names of `count`.
+fn listed(first: &[&str], count: usize) -> String {
+    let more = if count > first.len() { format!(" and {} more", count - first.len()) } else { String::new() };
+    first.join(", ") + &more
 }
 
 /// The reported duplicates that only other reported ones hold, down from one that something else holds.
@@ -239,28 +274,43 @@ fn grouped<'a>(new: &'a Lock, found: &[Vec<usize>], dups: &BTreeMap<&'a str, Vec
     reached
 }
 
-/// A pre-release identifier: numbers sort before text.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Id {
-    Number(u64),
-    Text(String),
+/// Sorts by version. [`Lock::parse`] takes only text that is one.
+fn order(version: &str) -> Option<Version> {
+    Version::parse(version).ok()
 }
 
-/// Sorts versions by semver precedence; text that isn't one sorts last, by text. Build metadata only breaks ties.
-fn order(version: &str) -> (bool, [u64; 3], bool, Vec<Id>, String) {
-    let (rest, build) = version.split_once('+').unwrap_or((version, ""));
-    let (core, pre) = rest.split_once('-').map_or((rest, None), |(c, p)| (c, Some(p)));
-    let numbers: Vec<u64> = core.split('.').map_while(|n| n.parse().ok()).collect();
-    let (Ok(core), true) = (<[u64; 3]>::try_from(numbers), core.split('.').count() == 3) else {
-        return (true, [0; 3], false, vec![], version.into());
-    };
-    let pre = pre.map_or(vec![], |p| p.split('.').map(|i| i.parse().map_or_else(|_| Id::Text(i.into()), Id::Number)).collect());
-    (false, core, pre.is_empty(), pre, build.into())
-}
-
-/// A source without its commit: an entry in `dependencies` has none.
+/// A source without its commit: an entry in `dependencies` has none. The commit comes after the last `#`, since a version 3
+/// lockfile writes a branch's own `#` as it is.
 fn no_commit(source: &str) -> &str {
-    source.split('#').next().unwrap_or(source)
+    source.rsplit_once('#').map_or(source, |(source, _)| source)
+}
+
+/// Each version of one crate, with where it comes from if another one here has the same version: no more of the source than
+/// tells them apart.
+fn told_apart(keys: &[&(String, Option<String>)]) -> Vec<String> {
+    fn whole(source: &str) -> &str {
+        source
+    }
+    let cuts = [origin, no_commit, whole];
+    let mut versions: HashMap<&str, usize> = HashMap::new();
+    let mut sources: [HashMap<(&str, &str), usize>; 3] = Default::default();
+    for (version, source) in keys {
+        *versions.entry(version).or_default() += 1;
+        for (seen, cut) in sources.iter_mut().zip(cuts) {
+            *seen.entry((version, source.as_deref().map_or("", cut))).or_default() += 1;
+        }
+    }
+    let told = |(version, source): &(String, Option<String>)| match source.as_deref() {
+        _ if versions[version.as_str()] == 1 => version.clone(),
+        None => format!("{version} of your own"),
+        Some(CRATES_IO) => format!("{version} from crates.io"),
+        Some(source) => {
+            let mut shorter = sources.iter().zip(cuts.map(|cut| cut(source)));
+            let shortest = shorter.find(|(seen, cut)| seen[&(version.as_str(), *cut)] == 1).map_or(source, |(_, cut)| cut);
+            format!("{version} from {shortest}")
+        }
+    };
+    keys.iter().map(|&key| told(key)).collect()
 }
 
 /// A source without its commit: moving a git dependency's `rev` isn't a new source.
@@ -310,12 +360,13 @@ pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]
     let mut report = Report::default();
     let none = Versions::new();
     let known = old.sources();
-    let label = |name: &str, key: &(String, Option<String>), how: fn(&Lock, &[Vec<usize>], usize) -> Option<String>| match new
+    let above = LazyCell::new(|| new.above(&found));
+    let label = |name: &str, key: &(String, Option<String>), shown: &str, how: How| match new
         .find(name, key)
-        .and_then(|i| how(new, &found, i))
+        .and_then(|i| how(new, &found, &above, i))
     {
-        Some(how) => format!("{} ({how})", key.0),
-        None => key.0.clone(),
+        Some(how) => format!("{shown} ({how})"),
+        None => shown.to_owned(),
     };
     let names: BTreeSet<&String> = old.crates.keys().chain(new.crates.keys()).collect();
     // The duplicates to report, with their versions in order.
@@ -339,7 +390,7 @@ pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]
         match (gone.as_slice(), came.as_slice()) {
             ([], []) => {}
             ([], came) => {
-                let versions: Vec<String> = came.iter().map(|key| label(name, key, Lock::via)).collect();
+                let versions: Vec<String> = came.iter().map(|key| label(name, key, &key.0, Lock::via)).collect();
                 report.changes.push(format!("+ {name} {}", versions.join(", ")));
             }
             (gone, []) => report.changes.push(format!("- {name} {}", gone.join(", "))),
@@ -359,7 +410,8 @@ pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]
             }
         }
         if let Some(keys) = dups.get(name.as_str()).filter(|_| !grouped.contains(name.as_str())) {
-            let versions: Vec<String> = keys.iter().map(|key| label(name, key, Lock::holders)).collect();
+            let versions: Vec<String> =
+                keys.iter().zip(told_apart(keys)).map(|(key, shown)| label(name, key, &shown, Lock::holders)).collect();
             report.flag(warn, Kind::Duplicate, format!("{name}: now locked in {} versions, {}", keys.len(), versions.join(" and ")));
         }
     }
@@ -441,7 +493,7 @@ mod tests {
         let parse = |name: &str, version: &str| {
             Lock::parse(&format!("version = 4\n[[package]]\nname = '{name}'\nversion = '{version}'\n")).map_err(|e| e.to_string())
         };
-        assert!(parse(&"a".repeat(128), &"1".repeat(128)).is_ok());
+        assert!(parse(&"a".repeat(128), &format!("1.0.0+{}", "1".repeat(122))).is_ok());
         let quoted = format!("{:?}...", "é".repeat(20));
         let long = "é".repeat(50_000);
         assert_eq!(parse(&long, "1.0.0").unwrap_err(), format!("a package's name has 100000 bytes, more than 128: {quoted}"));
@@ -470,6 +522,43 @@ mod tests {
         assert!((500_000..MOST).contains(&few), "{few}");
         let error = size(10_000).unwrap_err().to_string();
         assert!(error.starts_with("the answer has ") && error.ends_with(" bytes of text, more than 4000000"), "{error}");
+    }
+
+    #[test]
+    fn a_package_without_a_name_or_a_version_or_listed_twice_is_refused() {
+        let parse = |packages: &[(&str, &str, &str)]| {
+            let block =
+                |(name, version, more): &(&str, &str, &str)| format!("[[package]]\nname = '{name}'\nversion = '{version}'\n{more}\n");
+            Lock::parse(&format!("version = 4\n{}", packages.iter().map(block).collect::<String>())).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(parse(&[("", "1.0.0", "")]).unwrap_err(), "a package of version \"1.0.0\" has no name");
+        for version in
+            ["", "not-a-version", "1", "1.0", "1.0.0.0", "01.0.0", "v1.0.0", " 1.0.0", "1.0.0-", "1.0.0-01", "99999999999999999999.0.0"]
+        {
+            let error = parse(&[("b", "1.0.0", ""), ("a", version, "")]).unwrap_err();
+            assert!(error.starts_with(&format!("the version of package \"a\" isn't one: {version:?}: ")), "{error}");
+        }
+        let git = |rest: &str| format!("source = 'git+https://github.com/o/a{rest}'");
+        assert_eq!(parse(&[("a", "1.0.0", ""), ("a", "1.0.0", "checksum = 'x'")]).unwrap_err(), "package \"a\" 1.0.0 is listed twice");
+        assert_eq!(
+            parse(&[("a", "1.0.0", &git("#1")), ("a", "1.0.0", &git("#1"))]).unwrap_err(),
+            "package \"a\" 1.0.0 from git+https://github.com/o/a#1 is listed twice"
+        );
+        assert_eq!(parse(&[("a", "1.0.0", ""), ("a", "1.0.0", &git("#1")), ("a", "1.0.0", &git("?tag=x#1")), ("a", "1.0.1", "")]), Ok(()));
+    }
+
+    #[test]
+    fn what_cargo_reads_from_an_older_format_is_refused() {
+        let package = |table: &str| format!("{table}\nname = 'a'\nversion = '1.0.0'\nsource = '{REGISTRY}'\n");
+        let error =
+            |more: &str| Lock::parse(&format!("version = 4\n{}{more}", package("[[package]]"))).map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(
+            error(&package("[root]")).unwrap_err(),
+            "the lockfile holds a [root] package, which cargo doesn't write in version 3 or 4"
+        );
+        let reason = "[metadata] holds \"checksum a 1.0.0 (x)\", which makes cargo ignore every checksum in the lockfile";
+        assert_eq!(error("[metadata]\n'checksum a 1.0.0 (x)' = 'y'\n").unwrap_err(), reason);
+        assert_eq!(error("[metadata]\nchecksum = 'y'\n[[patch.unused]]\nname = 'b'\nversion = '1.0.0'\n"), Ok(()), "cargo keeps these");
     }
 
     #[test]
@@ -670,6 +759,56 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_may_hold_a_hash_that_a_version_3_lockfile_does_not_escape() {
+        let git = |branch: &str| format!("git+https://github.com/o/g?branch={branch}");
+        let [a, b] = ["we#ird+a", "we#ird+b"].map(git);
+        let new = [
+            p("app", "0.1.0", "", &["m", &format!("g 1.0.0 ({a})")]),
+            p("m", "1.0.0", REGISTRY, &[&format!("g 1.0.0 ({b})")]),
+            p("g", "1.0.0", &format!("{a}#abc"), &[]),
+            p("g", "1.0.0", &format!("{b}#abc"), &[]),
+        ];
+        assert_eq!(added(&new)[0], "+ g 1.0.0 (direct), 1.0.0 (via m)");
+        assert_eq!(duplicates(&new), [format!("g: now locked in 2 versions, 1.0.0 from {a} (direct) and 1.0.0 from {b} (via m)")]);
+    }
+
+    #[test]
+    fn copies_of_one_version_are_named_by_as_much_of_their_source_as_tells_them_apart() {
+        let git = |rest: &str| format!("git+https://github.com/o/x{rest}");
+        let line = |sources: &[&str]| {
+            let copies: Vec<Entry> = sources.iter().map(|source| p("x", "1.0.0", source, &[])).collect();
+            let [line] = &duplicates(&[copies, vec![p("x", "2.0.0", REGISTRY, &[])]].concat())[..] else { panic!() };
+            line.strip_prefix("x: now locked in ").unwrap().to_owned()
+        };
+        assert_eq!(line(&["", REGISTRY]), "3 versions, 1.0.0 of your own and 1.0.0 from crates.io and 2.0.0");
+        assert_eq!(
+            line(&["registry+https://r.example/i", &git("?rev=1#1")]),
+            format!("3 versions, 1.0.0 from {} and 1.0.0 from registry+https://r.example/i and 2.0.0", git(""))
+        );
+        assert_eq!(
+            line(&[&git("?rev=1#1"), &git("?rev=2#2")]),
+            format!("3 versions, 1.0.0 from {} and 1.0.0 from {} and 2.0.0", git("?rev=1"), git("?rev=2"))
+        );
+        assert_eq!(line(&[&git("#1"), &git("#2")]), format!("3 versions, 1.0.0 from {} and 1.0.0 from {} and 2.0.0", git("#1"), git("#2")));
+    }
+
+    /// Walking up from each package on its own took 11 s for as many in a release build, and nextest stops a test after 30 s.
+    #[test]
+    fn many_new_packages_in_a_wide_graph_take_no_square_of_time() {
+        const PACKAGES: usize = 40_000;
+        let mut text = "version = 4\n[[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['p0', 'p1', 'p2', 'p3']\n".to_owned();
+        for i in 0..PACKAGES {
+            let needs: Vec<String> = (1..=8).map(|n| i + n * (PACKAGES / 80)).filter(|&j| j < PACKAGES).map(|j| format!("p{j}")).collect();
+            let next = (i + 1 < PACKAGES).then(|| format!("p{}", i + 1));
+            let needs: Vec<String> = needs.into_iter().chain(next).collect();
+            text += &format!("[[package]]\nname = 'p{i}'\nversion = '1.0.0'\nsource = '{REGISTRY}'\ndependencies = {needs:?}\n");
+        }
+        let changes = compare(&graph(&[]), &Lock::parse(&text).unwrap(), &[], &[]).unwrap().changes;
+        assert_eq!(changes.len(), PACKAGES + 1);
+        assert!(changes.contains(&"+ p39999 1.0.0 (via p0, p1, p2 and 1 more)".to_owned()));
+    }
+
+    #[test]
     fn a_source_may_end_in_a_parenthesis() {
         let git = "git+https://github.com/o/g?branch=fix(x)";
         let new = [
@@ -766,7 +905,10 @@ mod tests {
             p("x", "1.0.0", REGISTRY, &[]),
             p("x", "1.0.0", &format!("{git}#1"), &[]),
         ];
-        assert_eq!(duplicates(&new), ["x: now locked in 2 versions, 1.0.0 and 1.0.0 (direct)"]);
+        assert_eq!(
+            duplicates(&new),
+            ["x: now locked in 2 versions, 1.0.0 from git+https://github.com/o/x and 1.0.0 from crates.io (direct)"]
+        );
     }
 
     #[test]
@@ -787,7 +929,7 @@ mod tests {
             p("x", "2.0.0", REGISTRY, &[]),
         ];
         let lines = [
-            "m: now locked in 3 versions, 0.9.0 (via t) and 0.10.0 (via u) and 0.10.0 (via u)",
+            "m: now locked in 3 versions, 0.9.0 (via t) and 0.10.0 from git+https://github.com/o/m (via u) and 0.10.0 from crates.io (via u)",
             "x: now locked in 2 versions, 1.0.0 (needed by m 0.9.0, m 0.10.0, via t, u) and 2.0.0 (direct)",
         ];
         assert_eq!(duplicates(&new), lines);
@@ -932,11 +1074,10 @@ mod tests {
             "1.0.0-alpha",
             "1.0.0+b",
             "1.0.0+a",
-            "1.0",
             "10.0.0",
         ];
         let sorted =
-            "0.62.2, 0.100.0, 1.0.0-alpha, 1.0.0-alpha.1, 1.0.0-alpha.beta, 1.0.0-rc.2, 1.0.0-rc.10, 1.0.0, 1.0.0+a, 1.0.0+b, 10.0.0, 1.0";
+            "0.62.2, 0.100.0, 1.0.0-alpha, 1.0.0-alpha.1, 1.0.0-alpha.beta, 1.0.0-rc.2, 1.0.0-rc.10, 1.0.0, 1.0.0+a, 1.0.0+b, 10.0.0";
         assert_eq!(lines(&[], &new), [format!("+ x {sorted}")]);
         assert_eq!(lines(&new, &[]), [format!("- x {sorted}")]);
         assert_eq!(lines(&["0.100.0", "0.62.2"], &["1.0.0-rc.10", "1.0.0-rc.2"]), ["~ x 0.62.2, 0.100.0 -> 1.0.0-rc.2, 1.0.0-rc.10"]);
@@ -967,6 +1108,16 @@ mod tests {
     }
 
     #[test]
+    fn an_old_lockfile_is_refused_with_the_way_to_update_it() {
+        let error = Lock::parse("[[package]]\nname = 'a'\nversion = '1.0.0'\n").unwrap_err().to_string();
+        assert!(
+            error.contains("no `version` line") && error.contains("old format") && error.contains("`cargo generate-lockfile`"),
+            "{error}"
+        );
+        assert_eq!(Lock::parse("version = 2").unwrap_err().to_string(), "lockfile version 2 isn't supported (3 and 4 are)");
+    }
+
+    #[test]
     fn what_could_forge_output_in_a_name_version_or_source_is_refused() {
         for (field, value) in [
             ("name", "x\\n::error::forged"),
@@ -974,7 +1125,7 @@ mod tests {
             ("name", "x\\ty"),
             ("name", "##[error]x"),
             ("source", "s##[group]"),
-            ("version", "1\\n"),
+            ("version", "1.0.0\\n"),
             ("source", "a\\r"),
         ] {
             let mut package = [("name", "a"), ("version", "1.0.0"), ("source", "s")];
