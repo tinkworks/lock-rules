@@ -151,7 +151,7 @@ type Wrong = (Level, Option<&'static str>, bool, Vec<usize>);
 struct Judge<'a> {
     deny: &'a Deny,
     packages: &'a [Package],
-    versions: Vec<Version>,
+    versions: &'a [Version],
     /// The packages in the graph by name, each name's in version order.
     by_name: BTreeMap<&'a str, Vec<usize>>,
     above: Vec<Vec<usize>>,
@@ -168,9 +168,7 @@ struct Judge<'a> {
 impl<'a> Judge<'a> {
     fn new(lock: &'a Lock, deny: &'a Deny) -> Result<Self, Error> {
         let packages = &lock.packages[..];
-        let bad = |p: &Package, e| Error(format!("the version of {} isn't one: {:?}: {e}", p.name, p.version));
-        let versions: Vec<Version> =
-            packages.iter().map(|p| Version::parse(&p.version).map_err(|e| bad(p, e))).collect::<Result<_, _>>()?;
+        let versions = &lock.versions[..];
         let (below, above) = (lock.dependencies()?, lock.dependents()?);
         let mut steps = Steps(STEPS);
 
@@ -1111,7 +1109,5 @@ mod tests {
         let many = Deny::parse(&format!("bans.deny = [{}]", "'a',".repeat(200_000))).unwrap();
         let error = deny(&lock(&[]), None, &Lock::parse(&text).unwrap(), &many, Manifests::Same).unwrap_err().to_string();
         assert!(error.contains("take more than 20000000 steps"), "{error}");
-        let error = deny(&lock(&[]), None, &lock(&[("a x", &[])]), &Deny::parse("").unwrap(), Manifests::Same).unwrap_err().to_string();
-        assert!(error.starts_with("the version of a isn't one: \"x\""), "{error}");
     }
 }

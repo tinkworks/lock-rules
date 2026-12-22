@@ -464,6 +464,28 @@ fn a_lockfile_with_a_forged_command_in_a_name_is_refused() {
 }
 
 #[test]
+fn a_lockfile_cargo_refuses_is_refused_on_either_side() {
+    let good = "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n";
+    for (name, bad, reason) in [
+        ("bad_version", good.replace("1.0.0", "not-a-version"), "the version of package \"a\" isn't one: \"not-a-version\": "),
+        ("bad_name", good.replace("\"a\"", "\"\""), "a package of version \"1.0.0\" has no name"),
+        ("bad_twice", good.to_owned() + &good["version = 4\n".len()..], "package \"a\" 1.0.0 is listed twice"),
+        ("bad_root", good.to_owned() + "[root]\nname = \"b\"\nversion = \"1.0.0\"\n", "the lockfile holds a [root] package"),
+        ("bad_sums", good.to_owned() + "[metadata]\n\"checksum a 1.0.0 (x)\" = \"y\"\n", "[metadata] holds \"checksum a 1.0.0 (x)\""),
+    ] {
+        let root = repo(name, &["a"]);
+        for (before, after) in [(good, &bad[..]), (&bad, good), (&bad, &bad)] {
+            std::fs::write(root.join("Cargo.lock"), before).expect("write");
+            git(&root, &["commit", "-qam", "before", "--allow-empty"]);
+            std::fs::write(root.join("Cargo.lock"), after).expect("write");
+            let (code, out, err) = lock_rules(&root, &[]);
+            assert_eq!((code, out.as_str()), (Some(2), ""), "{name}: {err}");
+            assert!(err.contains(reason), "{name}: {err}");
+        }
+    }
+}
+
+#[test]
 fn github_has_no_old_style_command_to_obey() {
     let root = repo("forged-old", &["a"]);
     // As a name, and in text that isn't TOML, which the error quotes.
