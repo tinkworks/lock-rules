@@ -18,7 +18,8 @@ use lock_rules::{Denied, Deny, Kind, Lock, Manifests, cargo_config, compare, den
     args_conflicts_with_subcommands = true,
     about,
     after_help = "Fails when a package's checksum changes without its version, when a crate gains another \
-                  version, and when a package comes from a source the old lockfile didn't use.\n\n\
+                  version, and when a package comes from a source the old lockfile didn't use, or from a \
+                  local path instead of a registry or git.\n\n\
                   Exit codes: 0 nothing needs a person, 1 something does, 2 can't compare or can't tell."
 )]
 struct Cli {
@@ -54,7 +55,7 @@ struct Cli {
 enum Warn {
     /// A crate that is now locked in more versions.
     Duplicate,
-    /// A package from a source the old lockfile didn't use.
+    /// A package from a source the old lockfile didn't use, or from a local path instead of a registry or git.
     Source,
 }
 

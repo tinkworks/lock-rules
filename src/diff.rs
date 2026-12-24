@@ -313,6 +313,15 @@ fn told_apart(keys: &[&(String, Option<String>)]) -> Vec<String> {
     keys.iter().map(|&key| told(key)).collect()
 }
 
+/// A version that a change replaces with the same version from elsewhere, or from another commit, which is said in full.
+fn with_source((version, source): &(String, Option<String>)) -> String {
+    match source.as_deref() {
+        None => format!("{version} of your own"),
+        Some(CRATES_IO) => format!("{version} from crates.io"),
+        Some(source) => format!("{version} from {source}"),
+    }
+}
+
 /// A source without its commit: moving a git dependency's `rev` isn't a new source.
 pub(crate) fn origin(source: &str) -> &str {
     source.split(['?', '#']).next().unwrap_or(source)
@@ -324,7 +333,8 @@ pub(crate) fn origin(source: &str) -> &str {
 pub enum Kind {
     /// A crate that is now locked in more versions.
     Duplicate,
-    /// A package from a source the old lockfile didn't use.
+    /// A package from a source the old lockfile didn't use, or from a local path where the old one had the crate only from
+    /// a registry or git.
     Source,
 }
 
@@ -333,7 +343,7 @@ pub enum Kind {
 #[non_exhaustive]
 pub struct Report {
     /// What the change did, one line for each crate: `+ a 1.0.0 (via b)` was added, `- a 1.0.0` removed, and
-    /// `~ a 1.0.0 -> 1.0.1` changed. What is in brackets says who brought it in: `direct`, or your direct dependencies.
+    /// `~ a 1.0.0 -> 1.0.1` changed. A version on both sides of the arrow says where each came from. What is in brackets says who brought it in: `direct`, or your direct dependencies.
     pub changes: Vec<String>,
     /// Findings of a [`Kind`] that the caller wanted as warnings.
     pub warnings: Vec<String>,
@@ -382,25 +392,38 @@ pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]
     let grouped = grouped(new, &found, &dups);
     for name in names {
         let (was, is) = (old.crates.get(name).unwrap_or(&none), new.crates.get(name).unwrap_or(&none));
-        let mut gone: Vec<&str> = was.keys().filter(|k| !is.contains_key(*k)).map(|(v, _)| v.as_str()).collect();
+        let mut gone: Vec<&(String, Option<String>)> = was.keys().filter(|k| !is.contains_key(*k)).collect();
         let mut came: Vec<&(String, Option<String>)> = is.keys().filter(|k| !was.contains_key(*k)).collect();
-        gone.sort_by_cached_key(|v| order(v));
+        gone.sort_by_cached_key(|(v, _)| order(v));
         came.sort_by_cached_key(|(v, _)| order(v));
-        let came_versions: Vec<&str> = came.iter().map(|(v, _)| v.as_str()).collect();
+        // Without the source, a version on both sides would read as if nothing changed.
+        let side = |these: &[&(String, Option<String>)], others: &[&(String, Option<String>)]| {
+            let others: BTreeSet<&str> = others.iter().map(|(v, _)| v.as_str()).collect();
+            let shown = these.iter().map(|&key| if others.contains(key.0.as_str()) { with_source(key) } else { key.0.clone() });
+            shown.collect::<Vec<_>>().join(", ")
+        };
         match (gone.as_slice(), came.as_slice()) {
             ([], []) => {}
             ([], came) => {
                 let versions: Vec<String> = came.iter().map(|key| label(name, key, &key.0, Lock::via)).collect();
                 report.changes.push(format!("+ {name} {}", versions.join(", ")));
             }
-            (gone, []) => report.changes.push(format!("- {name} {}", gone.join(", "))),
-            (gone, _) => report.changes.push(format!("~ {name} {} -> {}", gone.join(", "), came_versions.join(", "))),
+            (gone, []) => report.changes.push(format!("- {name} {}", side(gone, &[]))),
+            (gone, came) => report.changes.push(format!("~ {name} {} -> {}", side(gone, came), side(came, gone))),
         }
+        // Its contents are no longer what a registry or a commit vouches for, and it has no checksum that could change.
+        let from: BTreeSet<&str> = was.keys().filter_map(|(_, source)| source.as_deref()).map(origin).collect();
+        let had_local = was.keys().any(|(_, source)| source.is_none());
         for ((version, source), checksum) in is {
             if let Some(before) = was.get(&(version.clone(), source.clone()))
                 && before != checksum
             {
                 report.problems.push(format!("{name} {version}: the checksum changed but the version didn't"));
+            }
+            if source.is_none() && !had_local && !from.is_empty() {
+                let from: Vec<&str> = from.iter().map(|&source| if source == CRATES_IO { "crates.io" } else { source }).collect();
+                let line = format!("{name} {version}: comes from a local path, and before only from {}", cut(&from));
+                report.flag(warn, Kind::Source, line);
             }
             if let Some(source) = source.as_deref().map(origin)
                 && !known.contains(source)
@@ -622,6 +645,56 @@ mod tests {
         assert_eq!(problems(&one, &two), [""; 0]);
         let moved = at("git+https://github.com/fork/b?rev=1#1");
         assert_eq!(problems(&one, &moved), ["b 1.0.0: comes from a new source, git+https://github.com/fork/b"]);
+    }
+
+    #[test]
+    fn a_published_crate_that_becomes_a_local_path_is_a_problem() {
+        let old = lock(&[("app", "0.1.0", "", ""), ("a", "1.0.0", REGISTRY, "x")]);
+        let same = lock(&[("app", "0.1.0", "", ""), ("a", "1.0.0", "", "")]);
+        let report = compare(&old, &same, &[], &[]).unwrap();
+        assert_eq!(report.changes, ["~ a 1.0.0 from crates.io -> 1.0.0 of your own"]);
+        assert_eq!(report.problems, ["a 1.0.0: comes from a local path, and before only from crates.io"]);
+        let warned = warned(&old, &same, &[Kind::Source]);
+        assert_eq!((warned.warnings, warned.problems), (report.problems, vec![]));
+        // Another version at the same time hides nothing.
+        let newer = lock(&[("app", "0.1.0", "", ""), ("a", "1.0.1", "", "")]);
+        assert_eq!(problems(&old, &newer), ["a 1.0.1: comes from a local path, and before only from crates.io"]);
+        let git = lock(&[("a", "1.0.0", "git+https://github.com/o/a?rev=1#1", "x")]);
+        assert_eq!(problems(&git, &same), ["a 1.0.0: comes from a local path, and before only from git+https://github.com/o/a"]);
+        // Accepting the second version doesn't accept where it comes from.
+        let both = lock(&[("app", "0.1.0", "", ""), ("a", "1.0.0", REGISTRY, "x"), ("a", "1.0.0", "", "")]);
+        let allowed = compare(&old, &both, &["a".into()], &[]).unwrap().problems;
+        assert_eq!(allowed, ["a 1.0.0: comes from a local path, and before only from crates.io"]);
+        // One that was there before, a crate of our own that is new, and the way back to a source in use.
+        assert_eq!(problems(&both, &newer), [""; 0]);
+        assert_eq!(problems(&same, &newer), [""; 0]);
+        assert_eq!(problems(&lock(&[("b", "1.0.0", REGISTRY, "x")]), &same), [""; 0]);
+        let old = lock(&[("a", "1.0.0", "", ""), ("b", "1.0.0", REGISTRY, "x")]);
+        let back = lock(&[("a", "1.0.0", REGISTRY, "x"), ("b", "1.0.0", REGISTRY, "x")]);
+        let report = compare(&old, &back, &[], &[]).unwrap();
+        assert_eq!(report.changes, ["~ a 1.0.0 of your own -> 1.0.0 from crates.io"]);
+        assert_eq!(report.problems, [""; 0]);
+    }
+
+    #[test]
+    fn a_version_on_both_sides_says_where_each_came_from() {
+        let changes = |old: &[&str], new: &[(&str, &str)]| {
+            let old: Vec<Entry> = old.iter().map(|source| p("a", "1.0.0", source, &[])).collect();
+            let new: Vec<Entry> = new.iter().map(|(version, source)| p("a", version, source, &[])).collect();
+            compare(&graph(&old), &graph(&new), &[], &[]).unwrap().changes
+        };
+        let git = |rest: &str| format!("git+https://github.com/o/a{rest}");
+        let [one, two] = [git("?branch=main#0123abc"), git("?branch=main#4567def")];
+        assert_eq!(changes(&[&one], &[("1.0.0", &two)]), [format!("~ a 1.0.0 from {one} -> 1.0.0 from {two}")]);
+        let [one, two] = [git("?tag=v1#0123abc"), git("?tag=v2#4567def")];
+        assert_eq!(changes(&[&one], &[("1.0.0", &two)]), [format!("~ a 1.0.0 from {one} -> 1.0.0 from {two}")]);
+        assert_eq!(changes(&[&one], &[("1.0.1", &two)]), ["~ a 1.0.0 -> 1.0.1"], "the versions tell");
+        assert_eq!(changes(&[&one], &[("1.0.0", &two), ("1.0.1", &two)]), [format!("~ a 1.0.0 from {one} -> 1.0.0 from {two}, 1.0.1")]);
+        // A copy that stays isn't part of the change.
+        assert_eq!(
+            changes(&[REGISTRY, &one], &[("1.0.0", REGISTRY), ("1.0.0", &two)]),
+            [format!("~ a 1.0.0 from {one} -> 1.0.0 from {two}")]
+        );
     }
 
     /// A package with its dependency entries; no source means one of our own crates.
