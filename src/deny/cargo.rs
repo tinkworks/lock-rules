@@ -24,7 +24,7 @@ use super::config::{LONGEST, Level, shown, too_deep};
 use super::source::Source;
 use super::{Denied, Deny};
 use crate::Error;
-use crate::diff::readable;
+use crate::diff::Room;
 
 /// Tables that only say how cargo builds, runs, prints, caches and logs in, never where packages come from.
 const HARMLESS: &[&str] = &[
@@ -275,27 +275,24 @@ fn mentions(value: &Value, part: &str) -> bool {
 }
 
 /// The findings in order, without repeats.
-#[derive(Default)]
 struct Found {
+    room: Room,
     seen: BTreeSet<String>,
     report: Denied,
 }
 
 impl Found {
-    fn add(&mut self, level: Level, text: String) {
-        if self.seen.insert(text.clone()) {
-            match level {
-                Level::Deny => self.report.problems.push(text),
-                Level::Warn => self.report.warnings.push(text),
-                Level::Allow => {}
-            }
-        }
+    fn add(&mut self, level: Level, text: String) -> Result<(), Error> {
+        let lines = match level {
+            Level::Deny => &mut self.report.problems,
+            Level::Warn => &mut self.report.warnings,
+            Level::Allow => return Ok(()),
+        };
+        if self.seen.insert(text.clone()) { self.room.push(lines, text) } else { Ok(()) }
     }
 
-    fn unsure(&mut self, text: String) {
-        if self.seen.insert(text.clone()) {
-            self.report.unsure.push(text);
-        }
+    fn unsure(&mut self, text: String) -> Result<(), Error> {
+        if self.seen.insert(text.clone()) { self.room.push(&mut self.report.unsure, text) } else { Ok(()) }
     }
 }
 
@@ -319,9 +316,9 @@ fn allowed(deny: &Deny, place: &Place) -> Option<bool> {
 }
 
 /// Judges a place that a setting leads to. `hidden` if the lockfile doesn't show it, as for a replacement.
-fn judge(found: &mut Found, deny: &Deny, place: &Place, setting: &str, hidden: bool) {
+fn judge(found: &mut Found, deny: &Deny, place: &Place, setting: &str, hidden: bool) -> Result<(), Error> {
     let (kind, url, level) = match place {
-        Place::CratesIo => return,
+        Place::CratesIo => return Ok(()),
         Place::Registry(url) => ("registry", url, deny.unknown_registry),
         Place::Git(url) => ("git", url, deny.unknown_git),
         Place::Local(kind, path) => {
@@ -337,7 +334,7 @@ fn judge(found: &mut Found, deny: &Deny, place: &Place, setting: &str, hidden: b
         return found.unsure(format!("can't tell: {setting} leads to {}, a URL that isn't in a form compared here", shown(url)));
     };
     if allowed {
-        return;
+        return Ok(());
     }
     let text = format!("source-not-allowed: detected '{kind}' source not explicitly allowed: {} ({setting})", shown(url));
     match (level, hidden) {
@@ -368,7 +365,7 @@ fn judge(found: &mut Found, deny: &Deny, place: &Place, setting: &str, hidden: b
 ///
 /// Fails if the answer would hold more than 4 MB of text.
 pub fn cargo_config(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str, home: Option<&str>, deny: &Deny) -> Result<Denied, Error> {
-    let mut found = Found::default();
+    let mut found = Found { room: Room::new(), seen: BTreeSet::new(), report: Denied::default() };
     let before: Vec<(&str, Table)> = old.iter().map(|(path, text)| (*path, read(text).unwrap_or_default())).collect();
     let (mut after, mut unread) = (Vec::new(), BTreeMap::new());
     for (path, text) in new {
@@ -386,21 +383,19 @@ pub fn cargo_config(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str, ho
         let (was, is) = (chain(&before, start, home), chain(&after, start, home));
         for (path, table) in &is {
             if let Some(why) = unread.get(path) {
-                found.unsure(format!("can't tell: {} can't be read: {why}", shown(path)));
+                found.unsure(format!("can't tell: {} can't be read: {why}", shown(path)))?;
             }
             if table.contains_key("include") {
-                found.unsure(format!("can't tell: include in {} {INCLUDE}", shown(path)));
+                found.unsure(format!("can't tell: include in {} {INCLUDE}", shown(path)))?;
             }
         }
-        changed(&mut found, deny, &Effective::of(&was), &Effective::of(&is));
+        changed(&mut found, deny, &Effective::of(&was), &Effective::of(&is))?;
     }
-    let report = found.report;
-    readable(report.problems.iter().chain(&report.warnings).chain(&report.unsure))?;
-    Ok(report)
+    Ok(found.report)
 }
 
 /// Judges what cargo takes from other files or with other values than before, in one folder.
-fn changed(found: &mut Found, deny: &Deny, was: &Effective, is: &Effective) {
+fn changed(found: &mut Found, deny: &Deny, was: &Effective, is: &Effective) -> Result<(), Error> {
     let mut then: BTreeMap<(&[&str], &str), Vec<&Value>> = BTreeMap::new();
     for (key, value, path) in &was.settings {
         then.entry((&key[..], *path)).or_default().push(*value);
@@ -412,12 +407,12 @@ fn changed(found: &mut Found, deny: &Deny, was: &Effective, is: &Effective) {
         let setting = format!("{} in {}", shown(&key.join(".")), shown(path));
         match effect(key, value) {
             Effect::None | Effect::PatchRegistry("crates-io") => {}
-            Effect::Declares(place) => judge(found, deny, &place, &setting, false),
+            Effect::Declares(place) => judge(found, deny, &place, &setting, false)?,
             Effect::PatchRegistry(name) => {
                 let place = is.declared(name).unwrap_or_else(|| Place::Nowhere(name.into()));
-                judge(found, deny, &place, &setting, false);
+                judge(found, deny, &place, &setting, false)?;
             }
-            Effect::Unsure(why) => found.unsure(format!("can't tell: {setting} {why}")),
+            Effect::Unsure(why) => found.unsure(format!("can't tell: {setting} {why}"))?,
         }
     }
     for (key, value, path) in &is.settings {
@@ -428,9 +423,10 @@ fn changed(found: &mut Found, deny: &Deny, was: &Effective, is: &Effective) {
         let then = was.leads(name);
         let setting = format!("source.{}.replace-with in {}", shown(name), shown(path));
         for place in is.leads(name).difference(&then) {
-            judge(found, deny, place, &setting, true);
+            judge(found, deny, place, &setting, true)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -451,6 +447,25 @@ mod tests {
 
     fn added(text: &str, deny: &str) -> Vec<String> {
         judged(&[], &[(".cargo/config.toml", text)], deny)
+    }
+
+    #[test]
+    fn an_answer_over_4_mb_is_refused() {
+        // Each of 300 sources leads somewhere else in each folder.
+        let name = |i: usize| format!("{i:0>150}");
+        let root = (0..300).map(|i| format!("[source.{}]\nreplace-with = 'm'\n", name(i))).collect::<Vec<_>>().concat();
+        let judge = |folders: usize| {
+            let mut files = vec![(".cargo/config.toml".to_owned(), root.clone())];
+            files.extend(
+                (0..folders)
+                    .map(|i| (format!("{i}/.cargo/config.toml"), format!("[source.m]\nregistry = 'https://r.example/{}'\n", name(i)))),
+            );
+            let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+            cargo_config(&[], &files, "", None, &Deny::parse("sources.unknown-registry = 'deny'").unwrap()).map_err(|e| e.to_string())
+        };
+        // The root's own folder has no `m`.
+        assert_eq!(judge(3).unwrap().problems.len(), 900);
+        assert_eq!(judge(50).unwrap_err(), "the answer has more than 4000000 bytes of text");
     }
 
     #[test]

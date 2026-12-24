@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use semver::Version;
 
 use crate::Error;
-use crate::diff::{Lock, readable};
+use crate::diff::{Lock, Room};
 
 /// What a crate depends on: each dependency's name with its versions, each marked as one of our own or not.
 type Needs<'a> = BTreeMap<&'a str, BTreeSet<(&'a str, bool)>>;
@@ -67,7 +67,7 @@ pub struct Stale {
 pub fn stale(lock: &Lock, with: &Lock, with_name: &str) -> Result<Stale, Error> {
     let (here, there) = (own(lock), own(with));
     let (edges, with_edges) = (lock.dependencies()?, with.dependencies()?);
-    let mut problems = Vec::new();
+    let (mut problems, mut room) = (Vec::new(), Room::new());
     let mut shared = 0;
     for (name, mine) in &here {
         let Some(theirs) = there.get(name) else { continue };
@@ -77,11 +77,11 @@ pub fn stale(lock: &Lock, with: &Lock, with_name: &str) -> Result<Stale, Error> 
         shared += 1;
         let (a, b) = (&lock.packages[*i], &with.packages[*j]);
         if a.version != b.version {
-            problems.push(format!("{name}: version {} here, {} in {with_name}", a.version, b.version));
+            room.push(&mut problems, format!("{name}: version {} here, {} in {with_name}", a.version, b.version))?;
         }
         let (mine, theirs) = (needs(lock, &edges, *i), needs(with, &with_edges, *j));
         for dep in mine.keys().filter(|d| !theirs.contains_key(*d)) {
-            problems.push(format!("{name}: depends on {dep} here, not in {with_name}"));
+            room.push(&mut problems, format!("{name}: depends on {dep} here, not in {with_name}"))?;
         }
         for (dep, versions) in &mine {
             let Some(other) = theirs.get(dep) else { continue };
@@ -89,20 +89,19 @@ pub fn stale(lock: &Lock, with: &Lock, with_name: &str) -> Result<Stale, Error> 
             let skip = versions.iter().any(|v| v.1) && other.iter().any(|v| v.1);
             let (versions, other) = (kept(versions, skip), kept(other, skip));
             if other.is_empty() && !versions.is_empty() {
-                problems.push(format!("{name}: depends on a published {dep} here, not in {with_name}"));
+                room.push(&mut problems, format!("{name}: depends on a published {dep} here, not in {with_name}"))?;
                 continue;
             }
             // A version only `with` has says nothing, like a dependency only it has.
             if !classes(&versions).is_subset(&classes(&other)) {
                 let join = |v: &BTreeSet<&str>| v.iter().copied().collect::<Vec<_>>().join(", ");
-                problems.push(format!("{name}: {dep} {} here, {} in {with_name}", join(&versions), join(&other)));
+                room.push(&mut problems, format!("{name}: {dep} {} here, {} in {with_name}", join(&versions), join(&other)))?;
             }
         }
     }
     if shared == 0 {
         return Err(Error("no crate of ours is in both lockfiles".into()));
     }
-    readable(&problems)?;
     Ok(Stale { shared, problems })
 }
 
@@ -257,6 +256,6 @@ mod tests {
             Lock::parse(&text).unwrap()
         };
         let error = stale(&text(1), &text(2), "F").unwrap_err().to_string();
-        assert!(error.ends_with(" bytes of text, more than 4000000"), "{error}");
+        assert_eq!(error, "the answer has more than 4000000 bytes of text");
     }
 }

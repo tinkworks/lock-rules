@@ -27,7 +27,7 @@ pub use config::Deny;
 use config::{Level, PackageSpec, Part, shown};
 use source::{Source, Spec};
 
-use crate::diff::{Lock, cut, origin, readable};
+use crate::diff::{Lock, Room, cut, origin};
 use crate::{Error, diff::Package};
 
 /// The most steps one lockfile can take: entries times packages can be billions in crafted files. The lockfiles and
@@ -77,7 +77,8 @@ pub enum Manifests {
 /// What a finding is about, to find it again at the base. In the order of the report.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum About {
-    Banned(String),
+    /// The package. Many entries can ban one, and its source can be long.
+    Banned(Rc<str>),
     Duplicate(String),
     Skip(String),
     SkipTree(String),
@@ -290,6 +291,7 @@ impl<'a> Judge<'a> {
     }
 
     fn bans(&mut self) -> Result<(), Error> {
+        let mut ids: HashMap<usize, Rc<str>> = HashMap::new();
         for ban in &self.deny.bans {
             for i in self.named(&ban.spec)? {
                 let p = &self.packages[i];
@@ -320,7 +322,8 @@ impl<'a> Judge<'a> {
                 }
                 let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                 let text = format!("banned: crate '{} = {}' is explicitly banned{notes}", p.name, p.version);
-                let about = About::Banned(format!("{} {} {}", p.name, p.version, p.source.as_deref().unwrap_or_default()));
+                let id = || format!("{} {} {}", p.name, p.version, p.source.as_deref().unwrap_or_default()).into();
+                let about = About::Banned(ids.entry(i).or_insert_with(id).clone());
                 let loose = doubt == Some(MEMBER);
                 self.report(Finding { about, level: Level::Deny, count: 0, doubt, on: [i].into(), by, loose, text })?;
             }
@@ -677,7 +680,7 @@ pub fn deny(old: &Lock, old_deny: Option<&Deny>, new: &Lock, new_deny: &Deny, ma
         known.entry(&finding.about).or_default().push(finding);
     }
     let mut change = Change::new(&before, &after, manifests);
-    let mut report = Denied { left: new_deny.left.clone(), ..Denied::default() };
+    let (mut report, mut room) = (Denied { left: new_deny.left.clone(), ..Denied::default() }, Room::new());
     found.sort_by(|a, b| (&a.about, &a.text, a.doubt).cmp(&(&b.about, &b.text, b.doubt)));
     for finding in found {
         let (mut there, mut silent) = (false, false);
@@ -705,25 +708,24 @@ pub fn deny(old: &Lock, old_deny: Option<&Deny>, new: &Lock, new_deny: &Deny, ma
             (Level::Deny, Some(_)) => &mut report.unsure,
         };
         if lines.last() != Some(&text) {
-            lines.push(text);
+            room.push(lines, text)?;
         }
     }
     if change.wildcard() {
         let why = "can't tell: only a Cargo.toml shows a wildcard dependency (bans.wildcards), and the change may touch one";
-        report.unsure.push(why.into());
+        room.push(&mut report.unsure, why.into())?;
     }
-    let on = new_deny.unanswered.iter().map(|key| format!("can't tell: deny.toml sets {key}, which the lockfile doesn't answer"));
-    report.unsure.extend(on);
+    for key in &new_deny.unanswered {
+        room.push(&mut report.unsure, format!("can't tell: deny.toml sets {key}, which the lockfile doesn't answer"))?;
+    }
     let nothing = toml::Table::new();
     let (was, is) = (old_deny.map_or(&nothing, |deny| &deny.rest), &new_deny.rest);
     let changed: BTreeSet<&str> = was.keys().chain(is.keys()).filter(|key| was.get(*key) != is.get(*key)).map(String::as_str).collect();
     if !changed.is_empty() {
         let changed: Vec<&str> = changed.into_iter().collect();
-        report
-            .unsure
-            .push(format!("can't tell: the change to deny.toml touches {}, which the lockfile doesn't answer", changed.join(", ")));
+        let line = format!("can't tell: the change to deny.toml touches {}, which the lockfile doesn't answer", changed.join(", "));
+        room.push(&mut report.unsure, line)?;
     }
-    readable(report.problems.iter().chain(&report.warnings).chain(&report.unsure))?;
     Ok(report)
 }
 
@@ -823,6 +825,17 @@ mod tests {
         assert_eq!(all(&one, text), ["! banned: crate 'a = 1.0.0' is explicitly banned (no way ## [x]; use b instead)"]);
         assert_eq!(change(&one, text, &other, text).problems.len(), 1);
         assert_eq!(change(&other, "", &other, text).problems.len(), 1, "the entry is new");
+    }
+
+    #[test]
+    fn many_bans_of_one_package_hold_its_source_once() {
+        let source = format!("git+https://github.com/o/{}#1", "r".repeat(5000));
+        let lock = app(&[&format!("a 1.0.0 {source}")]);
+        let deny = Deny::parse(&format!("bans.deny = [{}]", "'a',".repeat(50))).unwrap();
+        let found = judge(&lock, &deny).unwrap().found;
+        let ids: Vec<&Rc<str>> = found.iter().filter_map(|f| if let About::Banned(id) = &f.about { Some(id) } else { None }).collect();
+        assert_eq!((ids.len(), &**ids[0]), (50, format!("a 1.0.0 {source}").as_str()));
+        assert!(ids.iter().all(|id| Rc::ptr_eq(id, ids[0])));
     }
 
     #[test]
