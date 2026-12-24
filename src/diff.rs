@@ -63,10 +63,40 @@ const LONGEST: usize = 128;
 /// real change is far below it.
 const MOST: usize = 4_000_000;
 
-/// Fails if these lines are more than anyone can use.
-pub(crate) fn readable<'a>(lines: impl IntoIterator<Item = &'a String>) -> Result<(), Error> {
-    let size: usize = lines.into_iter().map(String::len).sum();
-    if size > MOST { Err(Error(format!("the answer has {size} bytes of text, more than {MOST}"))) } else { Ok(()) }
+/// How many bytes of text an answer can still take. Each line is counted when it is made, so that an answer that is too long
+/// ends there, and not once all of it is in memory.
+pub(crate) struct Room(usize);
+
+impl Room {
+    pub(crate) fn new() -> Self {
+        Self(MOST)
+    }
+
+    fn full() -> Error {
+        Error(format!("the answer has more than {MOST} bytes of text"))
+    }
+
+    /// Adds a line to the answer.
+    pub(crate) fn push(&mut self, lines: &mut Vec<String>, line: String) -> Result<(), Error> {
+        self.0 = self.0.checked_sub(line.len()).ok_or_else(Self::full)?;
+        lines.push(line);
+        Ok(())
+    }
+
+    /// Joins the parts of a line that isn't added yet. Takes no more of them than the answer has room for.
+    fn join(&self, parts: impl IntoIterator<Item = String>, between: &str) -> Result<String, Error> {
+        let mut line = String::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                line += between;
+            }
+            line += &part;
+            if line.len() > self.0 {
+                return Err(Self::full());
+            }
+        }
+        Ok(line)
+    }
 }
 
 /// Whether an inline table opens anywhere. The lexer is the one `toml` uses, and doesn't recurse: strings and comments
@@ -353,8 +383,8 @@ pub struct Report {
 
 impl Report {
     /// A warning if `kind` is one of `warn`, else a problem.
-    fn flag(&mut self, warn: &[Kind], kind: Kind, line: String) {
-        if warn.contains(&kind) { &mut self.warnings } else { &mut self.problems }.push(line);
+    fn flag(&mut self, room: &mut Room, warn: &[Kind], kind: Kind, line: String) -> Result<(), Error> {
+        room.push(if warn.contains(&kind) { &mut self.warnings } else { &mut self.problems }, line)
     }
 }
 
@@ -367,7 +397,7 @@ impl Report {
 /// than 4 MB of text.
 pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]) -> Result<Report, Error> {
     let found = new.dependents()?;
-    let mut report = Report::default();
+    let (mut report, mut room) = (Report::default(), Room::new());
     let none = Versions::new();
     let known = old.sources();
     let above = LazyCell::new(|| new.above(&found));
@@ -400,53 +430,62 @@ pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]
         let side = |these: &[&(String, Option<String>)], others: &[&(String, Option<String>)]| {
             let others: BTreeSet<&str> = others.iter().map(|(v, _)| v.as_str()).collect();
             let shown = these.iter().map(|&key| if others.contains(key.0.as_str()) { with_source(key) } else { key.0.clone() });
-            shown.collect::<Vec<_>>().join(", ")
+            room.join(shown, ", ")
         };
         match (gone.as_slice(), came.as_slice()) {
             ([], []) => {}
             ([], came) => {
-                let versions: Vec<String> = came.iter().map(|key| label(name, key, &key.0, Lock::via)).collect();
-                report.changes.push(format!("+ {name} {}", versions.join(", ")));
+                let versions = room.join(came.iter().map(|key| label(name, key, &key.0, Lock::via)), ", ")?;
+                room.push(&mut report.changes, format!("+ {name} {versions}"))?;
             }
-            (gone, []) => report.changes.push(format!("- {name} {}", side(gone, &[]))),
-            (gone, came) => report.changes.push(format!("~ {name} {} -> {}", side(gone, came), side(came, gone))),
+            (gone, []) => {
+                let line = format!("- {name} {}", side(gone, &[])?);
+                room.push(&mut report.changes, line)?;
+            }
+            (gone, came) => {
+                let line = format!("~ {name} {} -> {}", side(gone, came)?, side(came, gone)?);
+                room.push(&mut report.changes, line)?;
+            }
         }
         // Its contents are no longer what a registry or a commit vouches for, and it has no checksum that could change.
         let from: BTreeSet<&str> = was.keys().filter_map(|(_, source)| source.as_deref()).map(origin).collect();
         let had_local = was.keys().any(|(_, source)| source.is_none());
+        // The first version from a local path. The others name it and not the old sources again: those can be long, and many.
+        let mut first_local: Option<&str> = None;
         for ((version, source), checksum) in is {
             if let Some(before) = was.get(&(version.clone(), source.clone()))
                 && before != checksum
             {
-                report.problems.push(format!("{name} {version}: the checksum changed but the version didn't"));
+                room.push(&mut report.problems, format!("{name} {version}: the checksum changed but the version didn't"))?;
             }
             if source.is_none() && !had_local && !from.is_empty() {
-                let from: Vec<&str> = from.iter().map(|&source| if source == CRATES_IO { "crates.io" } else { source }).collect();
-                let line = format!("{name} {version}: comes from a local path, and before only from {}", cut(&from));
-                report.flag(warn, Kind::Source, line);
+                let line = if let Some(first) = first_local {
+                    format!("{name} {version}: comes from a local path, like {first}")
+                } else {
+                    first_local = Some(version);
+                    let from: Vec<&str> = from.iter().map(|&source| if source == CRATES_IO { "crates.io" } else { source }).collect();
+                    format!("{name} {version}: comes from a local path, and before only from {}", cut(&from))
+                };
+                report.flag(&mut room, warn, Kind::Source, line)?;
             }
             if let Some(source) = source.as_deref().map(origin)
                 && !known.contains(source)
                 && !known.is_empty()
             {
-                report.flag(warn, Kind::Source, format!("{name} {version}: comes from a new source, {source}"));
+                report.flag(&mut room, warn, Kind::Source, format!("{name} {version}: comes from a new source, {source}"))?;
             }
         }
         if let Some(keys) = dups.get(name.as_str()).filter(|_| !grouped.contains(name.as_str())) {
-            let versions: Vec<String> =
-                keys.iter().zip(told_apart(keys)).map(|(key, shown)| label(name, key, &shown, Lock::holders)).collect();
-            report.flag(warn, Kind::Duplicate, format!("{name}: now locked in {} versions, {}", keys.len(), versions.join(" and ")));
+            let versions = keys.iter().zip(told_apart(keys)).map(|(key, shown)| label(name, key, &shown, Lock::holders));
+            let line = format!("{name}: now locked in {} versions, {}", keys.len(), room.join(versions, " and ")?);
+            report.flag(&mut room, warn, Kind::Duplicate, line)?;
         }
     }
     if !grouped.is_empty() {
         let names: Vec<&str> = grouped.into_iter().collect();
-        report.flag(
-            warn,
-            Kind::Duplicate,
-            format!("held only by the duplicates above, and also in several versions: {}", names.join(", ")),
-        );
+        let line = format!("held only by the duplicates above, and also in several versions: {}", names.join(", "));
+        report.flag(&mut room, warn, Kind::Duplicate, line)?;
     }
-    readable(report.changes.iter().chain(&report.warnings).chain(&report.problems))?;
     Ok(report)
 }
 
@@ -544,7 +583,45 @@ mod tests {
         let few = size(1000).unwrap();
         assert!((500_000..MOST).contains(&few), "{few}");
         let error = size(10_000).unwrap_err().to_string();
-        assert!(error.starts_with("the answer has ") && error.ends_with(" bytes of text, more than 4000000"), "{error}");
+        assert_eq!(error, "the answer has more than 4000000 bytes of text");
+    }
+
+    #[test]
+    fn text_that_does_not_fit_is_not_built() {
+        let mut room = Room::new();
+        assert_eq!(room.join(["a", "b"].map(str::to_owned), ", ").unwrap(), "a, b");
+        // It has no end, so this returns only if the size is checked on the way.
+        let mut made = 0;
+        let endless = std::iter::repeat_with(|| {
+            made += 1;
+            "x".repeat(1000)
+        });
+        assert!(room.join(endless, "").is_err());
+        assert_eq!(made, MOST / 1000 + 1);
+        let mut lines = Vec::new();
+        room.push(&mut lines, "x".repeat(MOST)).unwrap();
+        room.push(&mut lines, String::new()).unwrap();
+        assert!(room.push(&mut lines, "x".into()).is_err());
+        assert_eq!(lines.len(), 2, "exactly as much as fits");
+    }
+
+    #[test]
+    fn a_long_old_source_is_said_once_for_many_local_versions() {
+        let sources = ["a", "b", "c", "d"].map(|n| format!("git+https://x/{}", n.repeat(5000)));
+        let old: Vec<_> = sources.iter().map(|source| ("a", "1.0.0", source.as_str(), "x")).collect();
+        let versions: Vec<String> = (0..200).map(|v| format!("{v}.0.0")).collect();
+        let new: Vec<_> = versions.iter().map(|version| ("a", version.as_str(), "", "")).collect();
+        let (old, new) = (lock(&old), lock(&new));
+        for warn in [&[][..], &[Kind::Source]] {
+            let report = warned(&old, &new, warn);
+            let lines: Vec<&String> = report.problems.iter().chain(&report.warnings).filter(|l| l.contains("from a local path")).collect();
+            assert_eq!(lines.len(), 200, "each version has its line");
+            assert_eq!(*lines[0], format!("a 0.0.0: comes from a local path, and before only from {} and 1 more", sources[..3].join(", ")));
+            assert_eq!(lines[1], "a 1.0.0: comes from a local path, like 0.0.0");
+            // The four sources are once in the changes, and three of them once more here.
+            let built: usize = report.changes.iter().chain(&report.problems).chain(&report.warnings).map(String::len).sum();
+            assert!((35_000..60_000).contains(&built), "{built}");
+        }
     }
 
     #[test]
