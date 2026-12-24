@@ -161,12 +161,13 @@ lockfiles have, it says where `--lock` has fallen behind `--with`.
 
 | Line | Meaning |
 | --- | --- |
-| `+` `-` `~` | Added, removed, changed version |
+| `+` `-` `~` | Added, removed, changed. A version on both sides of a `~` line's arrow says where each came from, with the git commit: `~ a 1.0.0 from git+https://github.com/o/a#<commit> -> 1.0.0 from git+https://github.com/o/a#<commit>` |
 | `+ ... (direct)` `(via a, b)` | An added crate is a direct dependency of one of yours, or is reached from the direct ones named; more than three are cut to `and N more` |
 | `! ... the checksum changed but the version didn't` | The same release now has other contents |
 | `! ... now locked in 2 versions` | The change added a duplicate; ones already there don't count. Each version says who holds it: `needed by` the crates right above it, with their version if they have several and left out when `via` says the same, and `direct` or `via` as on a `+` line. Copies of one version say where they come from: `1.0.15 from crates.io (direct) and 1.0.15 from git+https://github.com/o/itoa (via a)` |
 | `! held only by the duplicates above, and also in several versions: a, b` | New duplicates that only other new duplicates hold, all on this one line: look at the ones above first |
 | `! ... comes from a new source` | A registry or git repository the old lockfile didn't use |
+| `! ... comes from a local path, and before only from crates.io` | A crate that the old lockfile had only from a registry or git now has no source, as after a `[patch]` with a `path` or once it is a crate of your own. The lockfile then holds no checksum or commit for it, so look at what is in that folder. `--warn source` makes it a warning, and so does `--deny-toml` |
 | `? ...` | A duplicate or new source that `--warn` turned into a warning; listed after the changes, before the problems, and counted in the summary only when there are some |
 | `! banned: ...`, `! duplicate: ...` | `--deny-toml`: what cargo-deny would say, starting with its code |
 | `! ...; can't tell: ...` | `--deny-toml`: only cargo-deny can answer this one; exit 2 |
