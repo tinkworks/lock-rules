@@ -210,6 +210,12 @@ struct Side<'a> {
     folder: &'a str,
     manifests: BTreeMap<&'a str, Table>,
     unread: Vec<(&'a str, String)>,
+    /// The `members` and `exclude` of the workspace, from the repository's root.
+    listed: Vec<Vec<String>>,
+    left_out: Vec<Vec<String>>,
+    /// The manifests of the workspace's members, and with them those of every crate that a path or a `[patch]` leads to.
+    members: BTreeSet<String>,
+    used: BTreeSet<String>,
 }
 
 /// What a manifest asks for that the lockfile doesn't have, or the other way round.
@@ -220,7 +226,10 @@ type Entry<'a> = (&'a str, Option<&'a str>, BTreeSet<(&'a str, &'a str)>);
 
 impl<'a> Side<'a> {
     fn new(files: &[(&'a str, &str)], folder: &'a str, lock: &'a Lock) -> Result<Self, Error> {
-        let mut side = Self { lock, below: lock.dependencies()?, folder, manifests: BTreeMap::new(), unread: Vec::new() };
+        let below = lock.dependencies()?;
+        let (manifests, unread) = (BTreeMap::new(), Vec::new());
+        let (listed, left_out, members, used) = (Vec::new(), Vec::new(), BTreeSet::new(), BTreeSet::new());
+        let mut side = Self { lock, below, folder, manifests, unread, listed, left_out, members, used };
         for (path, text) in files {
             let table = if text.len() > LONGEST {
                 Err(format!("it has {} bytes, more than {LONGEST}", text.len()))
@@ -234,7 +243,44 @@ impl<'a> Side<'a> {
                 Err(why) => side.unread.push((path, why)),
             }
         }
+        let folders = |key| texts(side.workspace().and_then(|workspace| workspace.get(key))).filter_map(|at| joined(folder, at)).collect();
+        (side.listed, side.left_out) = (folders("members"), folders("exclude"));
+        side.members = side.reached(files.iter().map(|(path, _)| (*path).to_owned()).filter(|path| side.named(path)).collect(), true);
+        let patches = side.patches().into_iter().filter_map(|patch| side.leads("", &patch));
+        side.used = side.reached(side.members.iter().cloned().chain(patches).collect(), false);
         Ok(side)
+    }
+
+    /// These manifests, and those that their path dependencies lead to. With `members`, only what cargo makes a member of the
+    /// workspace: what is in its folder, isn't excluded and has no other workspace.
+    fn reached(&self, mut todo: Vec<String>, members: bool) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        while let Some(path) = todo.pop() {
+            if let Some(table) = self.manifests.get(path.as_str()).filter(|_| !seen.contains(&path)) {
+                let needs = self.asked(table, members || self.members.contains(&path));
+                let next = needs.iter().filter_map(|need| self.leads(&path, need));
+                todo.extend(next.filter(|next| !members || self.named(next) || self.joins(next)));
+            }
+            seen.insert(path);
+        }
+        seen
+    }
+
+    /// Whether a path dependency of a member is one too.
+    fn joins(&self, path: &str) -> bool {
+        let inside = self.folder.is_empty() || path.strip_prefix(self.folder).is_some_and(|rest| rest.starts_with('/'));
+        let above = |other: &str| folder(other).is_empty() || path.strip_prefix(folder(other)).is_some_and(|rest| rest.starts_with('/'));
+        let nearer = |other: &str| folder(other).len() > self.folder.len() && above(other);
+        let own = self.manifests.iter().any(|(other, table)| nearer(other) && table.contains_key("workspace"));
+        self.workspace().is_some() && inside && !self.excluded(path) && !own
+    }
+
+    /// The manifest that a path dependency of the one at `path` leads to, if that is in the repository.
+    fn leads(&self, path: &str, need: &Need) -> Option<String> {
+        let (to, shared) = need.path?;
+        let mut at = joined(if shared || path.is_empty() { self.folder } else { folder(path) }, to)?;
+        at.push("Cargo.toml".into());
+        Some(at.join("/"))
     }
 
     /// The manifest beside the lockfile.
@@ -252,32 +298,12 @@ impl<'a> Side<'a> {
 
     /// Whether the workspace names this manifest itself, and doesn't leave it to a path dependency.
     fn named(&self, path: &str) -> bool {
-        if self.is_root(path) {
-            return true;
-        }
-        let Some(workspace) = self.workspace() else { return false };
         let Some(at) = joined(folder(path), "") else { return false };
-        let members = || texts(workspace.get("members")).filter_map(|member| joined(self.folder, member));
-        members().any(|member| member == at) || !self.excluded(path) && members().any(|member| matches(&member, &at))
+        self.is_root(path) || self.listed.contains(&at) || !self.excluded(path) && self.listed.iter().any(|member| matches(member, &at))
     }
 
     fn excluded(&self, path: &str) -> bool {
-        let Some(at) = joined(folder(path), "") else { return false };
-        let mut entries = texts(self.workspace().and_then(|workspace| workspace.get("exclude")));
-        entries.any(|entry| joined(self.folder, entry).is_some_and(|entry| at.starts_with(&entry)))
-    }
-
-    /// Whether it is a member if it is in the workspace at all: cargo makes one of each path dependency inside the folder.
-    fn member(&self, path: &str) -> bool {
-        let inside = self.folder.is_empty() || path.strip_prefix(self.folder).is_some_and(|rest| rest.starts_with('/'));
-        self.named(path) || self.workspace().is_some() && inside && !self.excluded(path)
-    }
-
-    /// Whether a dependency of the manifest at `path` is a member, and so has all its features on already.
-    fn needs_member(&self, path: &str, need: &Need) -> bool {
-        let Some((to, shared)) = need.path else { return false };
-        let at = joined(if shared { self.folder } else { folder(path) }, to);
-        at.is_some_and(|at| self.member(&at.iter().map(String::as_str).chain(["Cargo.toml"]).collect::<Vec<_>>().join("/")))
+        joined(folder(path), "").is_some_and(|at| self.left_out.iter().any(|entry| at.starts_with(entry)))
     }
 
     /// The name and the version of the package in a manifest; no version if it takes that from another workspace.
@@ -297,10 +323,15 @@ impl<'a> Side<'a> {
         packages.filter(|(_, p)| p.source.is_none() && p.name == name).map(|(i, _)| i).collect()
     }
 
-    /// The dependencies that a manifest asks for.
+    /// The dependencies that a manifest asks for, as far as they count for its crate.
     fn needs<'t>(&'t self, path: &str, table: &'t Table) -> Vec<Need<'t>> {
+        self.asked(table, self.members.contains(path))
+    }
+
+    /// The dependencies in a manifest, with those for development or without.
+    fn asked<'t>(&'t self, table: &'t Table, dev: bool) -> Vec<Need<'t>> {
         let targets = table.get("target").and_then(Value::as_table).into_iter().flat_map(Table::values).filter_map(Value::as_table);
-        let kinds = if self.member(path) { KINDS } else { KINDS.get(2..).unwrap_or_default() };
+        let kinds = if dev { KINDS } else { KINDS.get(2..).unwrap_or_default() };
         let tables = std::iter::once(table).chain(targets);
         let lists = tables.flat_map(|table| kinds.iter().filter_map(|kind| table.get(*kind)?.as_table()));
         let mut found: Vec<Need> = lists.flatten().map(|(key, spec)| Need::of(key, spec, self.root())).collect();
@@ -359,7 +390,9 @@ impl<'a> Side<'a> {
                     (there, *asked) = (true, true);
                 }
             }
-            if !there {
+            // Only a feature that is on makes cargo lock an optional dependency of a crate that isn't a member.
+            let off = need.optional && !self.members.contains(path) && !locked.contains_key(need.name);
+            if !there && !off {
                 found.insert(format!("{} needs {}", shown(name), need.shown()));
                 // It is said once, not also of what is locked in its place.
                 locked.remove(need.name);
@@ -383,6 +416,22 @@ impl<'a> Side<'a> {
         below.map(|p| (p.name.as_str(), p.version.as_str(), p.source.as_deref())).collect()
     }
 
+    /// What cargo locks of a crate that isn't a member and the lockfile doesn't explain: its features, what is optional, and
+    /// whether that all counted because it was a member.
+    fn features(&self, path: &str, table: &Table) -> (Option<Value>, BTreeSet<String>, bool) {
+        let needs = self.needs(path, table).into_iter();
+        let optional: BTreeSet<String> = needs.filter(|need| need.optional).map(|need| need.key.to_owned()).collect();
+        let all = self.members.contains(path) && !optional.is_empty();
+        (table.get("features").cloned(), optional, all)
+    }
+
+    /// The manifest of a crate that is used here: at the same path, or else in another folder.
+    fn before(&self, path: &str, name: Option<&str>) -> Option<(&str, &Table)> {
+        let used = || self.manifests.iter().filter(|(at, _)| self.used.contains(**at)).map(|(at, table)| (*at, table));
+        let same = |table: &Table| name.is_some() && self.package(table).map(|(name, _)| name) == name;
+        used().find(|(at, _)| *at == path).or_else(|| used().find(|(_, table)| same(table)))
+    }
+
     /// What the lockfile says about a dependency of a package: each version, its source and what it needs.
     fn entries(&self, package: &str, dependency: &str) -> BTreeSet<Entry<'_>> {
         let below = self.own(package).into_iter().flat_map(|i| &self.below[i]).map(|&j| (j, &self.lock.packages[j]));
@@ -394,27 +443,23 @@ impl<'a> Side<'a> {
 
 /// What a manifest changes about its dependencies without a trace in the lockfile, which would look the same if it was right
 /// and if nobody updated it.
-fn unseen(path: &str, was: &Side, is: &Side) -> Vec<String> {
-    let (Some(before), Some(after)) = (was.manifests.get(path), is.manifests.get(path)) else { return Vec::new() };
+fn unseen(path: &str, after: &Table, was: &Side, is: &Side) -> Vec<String> {
     let Some((name, _)) = is.package(after) else { return Vec::new() };
+    let Some((from, before)) = was.before(path, Some(name)) else { return Vec::new() };
     let mut old: BTreeMap<&str, (BTreeSet<&str>, From)> = BTreeMap::new();
-    for need in was.needs(path, before) {
+    for need in was.needs(from, before) {
         old.entry(need.name).or_insert_with(|| (BTreeSet::new(), need.from)).0.extend(need.features);
     }
     let mut now: BTreeMap<&str, (BTreeSet<&str>, From)> = BTreeMap::new();
     for need in is.needs(path, after) {
-        if !is.needs_member(path, &need) {
+        // A member has all its features on already.
+        if !is.leads(path, &need).is_some_and(|to| is.members.contains(&to)) {
             now.entry(need.name).or_insert_with(|| (BTreeSet::new(), need.from)).0.extend(need.features);
         }
     }
     let mut found = Vec::new();
-    // Of a crate that isn't a member, cargo locks only what the features that are on need.
-    let features = |side: &Side, table: &Table| {
-        let needs = side.needs(path, table).into_iter();
-        let optional: BTreeSet<String> = needs.filter(|need| need.optional).map(|need| need.key.to_owned()).collect();
-        (table.get("features").cloned(), optional)
-    };
-    if !is.member(path) && features(was, before) != features(is, after) && !is.own(name).is_empty() && was.below(name) == is.below(name) {
+    let same = !was.own(name).is_empty() && !is.own(name).is_empty() && was.below(name) == is.below(name);
+    if same && !is.members.contains(path) && was.features(from, before) != is.features(path, after) {
         found.push(shown(&format!("other features or optional dependencies in {name}")));
     }
     for (dependency, (features, from)) in now {
@@ -438,20 +483,42 @@ fn unseen(path: &str, was: &Side, is: &Side) -> Vec<String> {
     found
 }
 
+/// Whether [`cargo_manifests`] has to be given every `Cargo.toml` of the repository, and not only those that differ.
+///
+/// `old` and `new` are the manifests that differ and the one in `folder`, on each side, as for that function. The others matter
+/// if that one differs, since they can take their dependencies from it, or if only they say which crates belong to the
+/// workspace: a manifest differs that `members` doesn't name, or one asks for other local crates or other features of them.
+///
+/// It is `true` if one of them can't be read.
+pub fn needs_every_manifest(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str) -> bool {
+    let none = Lock::empty();
+    let (Ok(was), Ok(is)) = (Side::new(old, folder, &none), Side::new(new, folder, &none)) else { return true };
+    let local = |side: &Side, path: &str| -> BTreeSet<(Option<String>, Vec<String>)> {
+        let needs = side.manifests.get(path).map_or_default(|table| side.asked(table, true));
+        let local = needs.iter().filter(|need| need.path.is_some());
+        local.map(|need| (side.leads(path, need), need.features.iter().map(|&name| name.to_owned()).collect())).collect()
+    };
+    let text = |files: &[(&str, &str)], path: &str| files.iter().find(|(at, _)| *at == path).map(|(_, text)| (*text).to_owned());
+    let paths: BTreeSet<&str> = old.iter().chain(new).map(|(path, _)| *path).collect();
+    let mut differ = paths.into_iter().filter(|path| text(old, path) != text(new, path));
+    let broken = !was.unread.is_empty() || !is.unread.is_empty();
+    broken || differ.any(|path| is.is_root(path) || !was.named(path) || !is.named(path) || local(&was, path) != local(&is, path))
+}
+
 /// Whether `new` still fits the manifests that a change touches, for the workspace of the lockfile in `folder`.
 ///
 /// `old` and `new` are manifests on each side, as their path and text, with `old_lock` and `new_lock` the lockfile there. Paths
 /// start at the repository's root and have `/` between their parts; `folder` is one too, `""` for the root. Give every
-/// `Cargo.toml` that the change adds or edits, and the one in `folder`, on each side that has them. If that one
-/// changed, give every `Cargo.toml` of the repository, since the others can take their dependencies from it.
+/// `Cargo.toml` that the change adds, edits or removes, and the one in `folder`, on each side that has them, or every
+/// `Cargo.toml` of the repository if [`needs_every_manifest`] says so.
 ///
 /// Everything it finds is in [`Denied::unsure`], since cargo would update the lockfile, and what it then holds isn't known here:
 /// a dependency that the package's entry doesn't have in a version and from a source that the manifest asks for, one that it
 /// has and the manifest doesn't, a package or a version of one that isn't locked, a `[patch]` that isn't, a feature that is
 /// turned on for a crate whose entry stayed the same, other features of a path crate that isn't a member, and a manifest that
-/// can't be read, unless it stayed the same and `members` doesn't name it. What was so before isn't reported, nor
-/// is a manifest that is gone: cargo takes a lockfile that still has its package. A manifest of another workspace doesn't
-/// count, unless its package has the name of one in this lockfile.
+/// can't be read. What was so before isn't reported, nor is a manifest that is gone: cargo takes a lockfile that still has its
+/// package. Only the manifests count that cargo reads for this workspace: its members, and the crates that a path or a
+/// `[patch]` leads to.
 ///
 /// Fails if an entry in a package's `dependencies` matches no package, or several, in either lockfile, or if the answer would hold
 /// more than 4 MB of text.
@@ -465,17 +532,16 @@ pub fn cargo_manifests(
     let (was, is) = (Side::new(old, folder, old_lock)?, Side::new(new, folder, new_lock)?);
     let (mut found, mut room, mut steps) = (Denied::default(), Room::new(), Steps(STEPS));
     for (path, why) in &is.unread {
-        // One that nobody touched and that the workspace doesn't name can be a template, and was read only for the root's sake.
-        let text = |files: &[(&str, &str)]| files.iter().find(|(at, _)| at == path).map(|(_, text)| (*text).to_owned());
-        if !is.named(path) && text(old) == text(new) {
+        // Another can be a template.
+        if !is.used.contains(*path) {
             continue;
         }
         room.push(&mut found.unsure, format!("can't tell: {} can't be read: {why}", shown(path)))?;
     }
-    for (path, table) in &is.manifests {
+    for (path, table) in is.manifests.iter().filter(|(path, _)| is.used.contains(**path)) {
         let mut misfits = is.misfits(path, table, &mut steps)?;
-        if let Some(before) = was.manifests.get(path) {
-            let before = was.misfits(path, before, &mut steps)?;
+        if let Some((from, before)) = was.before(path, is.package(table).map(|(name, _)| name)) {
+            let before = was.misfits(from, before, &mut steps)?;
             misfits.retain(|misfit| !before.contains(misfit));
             if is.is_root(path) {
                 let gone = was.patches().into_iter().filter(|patch| was.patched(patch) && is.patched(patch));
@@ -492,7 +558,7 @@ pub fn cargo_manifests(
             let line = format!("can't tell: the lockfile doesn't fit {}, so cargo would change it: {}", shown(path), cut(&misfits));
             room.push(&mut found.unsure, line)?;
         }
-        let unseen = unseen(path, &was, &is);
+        let unseen = unseen(path, table, &was, &is);
         if !unseen.is_empty() {
             let unseen: Vec<&str> = unseen.iter().map(String::as_str).collect();
             let why = "and the lockfile doesn't say whether that needs another crate";
@@ -599,8 +665,28 @@ mod tests {
         };
         let broken = "[package]\nname = {{name}}\n";
         assert_eq!(judged("", broken, broken), 0);
-        assert_eq!(judged("", "", broken), 1, "the change broke it");
-        assert_eq!(judged("[workspace]\nmembers = ['templates/*']\n", broken, broken), 1, "a member may take what the root changed");
+        assert_eq!(judged("", "", broken), 0, "nothing leads to it");
+        let deep = format!("[package]\nname = 'x'\n[package.metadata]\nx = {}{}\n", "[".repeat(20), "]".repeat(20));
+        for text in [broken, &deep] {
+            assert_eq!(judged("[workspace]\nmembers = ['templates/*']\n", text, text), 1, "a member may take what the root changed");
+            assert_eq!(judged("[workspace]\n[dependencies]\nx = { path = 'templates/x' }\n", text, text), 1, "as may a path crate");
+        }
+    }
+
+    #[test]
+    fn every_manifest_is_needed_only_if_the_others_matter() {
+        let root = "[workspace]\nmembers = ['a', 'b']\n";
+        let a = |more: &str| format!("[package]\nname = 'a'\n[dependencies]\n{more}");
+        let needs = |path: &str, old: &str, new: &str| {
+            needs_every_manifest(&[("Cargo.toml", root), (path, old)], &[("Cargo.toml", root), (path, new)], "")
+        };
+        assert!(!needs("a/Cargo.toml", &a(""), &a("x = '1'")));
+        assert!(!needs("a/Cargo.toml", &a("b = { path = '../b' }"), &a("b = { path = '../b' }\nx = '1'")));
+        assert!(needs("a/Cargo.toml", &a(""), &a("b = { path = '../b' }")));
+        assert!(needs("a/Cargo.toml", &a("b = { path = '../b' }"), &a("b = { path = '../b', features = ['x'] }")));
+        assert!(needs("c/Cargo.toml", &a(""), &a("x = '1'")), "only another manifest leads there");
+        assert!(needs("a/Cargo.toml", &a(""), "[broken"));
+        assert!(needs_every_manifest(&[("Cargo.toml", root)], &[("Cargo.toml", "[workspace]\n")], ""));
     }
 
     #[test]

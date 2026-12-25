@@ -191,6 +191,12 @@ impl Lock {
         Ok(Self { crates, by_name, packages: file.package, unused: file.patch.unused, versions: parsed, rank })
     }
 
+    /// A lockfile without packages.
+    pub(crate) fn empty() -> Self {
+        let (crates, by_name) = (BTreeMap::new(), HashMap::new());
+        Self { crates, by_name, packages: Vec::new(), unused: Vec::new(), versions: Vec::new(), rank: Vec::new() }
+    }
+
     fn sources(&self) -> BTreeSet<&str> {
         self.crates.values().flat_map(BTreeMap::keys).filter_map(|(_, source)| source.as_deref()).map(origin).collect()
     }

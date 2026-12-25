@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, anyhow, bail, ensure};
+use lock_rules::needs_every_manifest;
 
 /// How a `CACHEDIR.TAG` starts. cargo writes one into the folder it builds in.
 const CACHE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
@@ -76,8 +77,8 @@ pub(crate) struct Configs {
     pub(crate) home: Option<String>,
 }
 
-/// The `Cargo.toml` files that differ, and those beside the lockfiles, as paths and texts. If one of those differs, all of them:
-/// the others can take their dependencies from it.
+/// The `Cargo.toml` files that differ, and those beside the lockfiles, as paths and texts, or all of them if the others matter
+/// too ([`needs_every_manifest`]).
 #[derive(Default)]
 pub(crate) struct Changed {
     pub(crate) old: Vec<(String, String)>,
@@ -180,6 +181,11 @@ fn configs(old: &Side, new: &Side) -> anyhow::Result<Configs> {
     Ok(found)
 }
 
+/// The path and text of each file, borrowed.
+pub(crate) fn borrowed(files: &[(String, String)]) -> Vec<(&str, &str)> {
+    files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
+}
+
 /// The manifests that differ, read on both sides, with those beside the lockfiles.
 fn changed(old: &Side, new: &Side, folders: &[String]) -> anyhow::Result<Changed> {
     let differs = |path: &str| old.manifests.get(path) != new.manifests.get(path);
@@ -190,9 +196,13 @@ fn changed(old: &Side, new: &Side, folders: &[String]) -> anyhow::Result<Changed
         found.unread.push(format!("can't tell: {path} is a link to {to}, and the manifest behind it isn't looked at here"));
     }
     if manifests().any(|path| differs(path)) {
-        let all = manifests().any(|path| beside(path) && differs(path));
-        let wanted = |path: &str| is(path, "Cargo.toml") && (all || beside(path) || differs(path));
+        let wanted = |path: &str| is(path, "Cargo.toml") && (beside(path) || differs(path));
         (found.old, found.new) = (old.texts(wanted)?, new.texts(wanted)?);
+        let every = |folder: &String| needs_every_manifest(&borrowed(&found.old), &borrowed(&found.new), folder);
+        if folders.iter().any(every) {
+            let all = |path: &str| is(path, "Cargo.toml");
+            (found.old, found.new) = (old.texts(all)?, new.texts(all)?);
+        }
     }
     Ok(found)
 }

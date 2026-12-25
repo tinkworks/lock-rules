@@ -1072,6 +1072,23 @@ fn a_manifest_that_the_lockfile_no_longer_fits_is_never_passed_in_silence() {
     let edit = "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\na = \"2\"\n";
     assert_eq!(configured_after(&root, None, |root| put(root, "Cargo.toml", edit)), [(Some(2), line.into()), (Some(2), line.into())]);
 
+    // Only the root's `[patch]` says that the lockfile holds this crate, and the root doesn't change.
+    let vendored = |more: &str| {
+        let optional = "[dependencies]\nitoa = { version = \"1\", optional = true }\n";
+        format!("[package]\nname = \"a\"\nversion = \"1.0.0\"\n{optional}[features]\nx = [\"itoa\"]\n{more}")
+    };
+    let root = configured("unfit-vendored", |root| {
+        put(root, "deny.toml", policy);
+        put(root, "Cargo.toml", &format!("[workspace]\n{toml}[patch.crates-io]\na = {{ path = \"vendor/a\" }}\n"));
+        put(root, "vendor/a/Cargo.toml", &vendored(""));
+        let app = "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n";
+        put(root, "Cargo.lock", &format!("version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n{app}"));
+    });
+    for (code, out) in configured_after(&root, None, |root| put(root, "vendor/a/Cargo.toml", &vendored("default = [\"x\"]\n"))) {
+        assert_eq!(code, Some(2));
+        assert!(out.contains("vendor/a/Cargo.toml now asks for other features"), "{out}");
+    }
+
     let root = start("unfit-link");
     let runs = configured_after(&root, None, |root| {
         put(root, "b/real", "");

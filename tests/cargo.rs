@@ -378,6 +378,57 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
     let (taken, unsure, said) = fits(&world, &at, &patched, &base, &with);
     assert!(!taken && !unsure.is_empty(), "{said}{unsure:?}");
 
+    // A patch to a folder: the crate there isn't a member, so cargo leaves out what it needs for development, and what is
+    // optional until a feature turns it on.
+    let log = |version: &str, more: &str| {
+        format!(
+            "[package]\nname = 'b'\nversion = '{version}'\nedition = '2021'\n[dependencies]\na = {{ version = '2.0.0-rc.1', optional = true }}\n\
+             [dev-dependencies]\nz = {{ package = 'a', version = '3' }}\n[features]\nx = ['a']\n{more}"
+        )
+    };
+    let to = |folder: &str| {
+        let mut files = base.clone();
+        *files.get_mut("Cargo.toml").unwrap() += &format!("[patch.crates-io]\nb = {{ path = 'vendor/{folder}' }}\n");
+        files.insert("vendor/one/Cargo.toml", log("1.0.0", ""));
+        files.insert("vendor/two/Cargo.toml", log("1.0.1", ""));
+        files.insert("vendor/same/Cargo.toml", log("1.0.0", ""));
+        files.insert("vendor/more/Cargo.toml", log("1.0.0", "default = ['x']\n"));
+        files
+    };
+    let vendored = to("one");
+    let with = locked(&world, &at, &vendored);
+    let mut turned = vendored.clone();
+    turned.insert("vendor/one/Cargo.toml", log("1.0.0", "default = ['x']\n"));
+    let mut development = vendored.clone();
+    development.insert("vendor/one/Cargo.toml", log("1.0.0", "").replace("version = '3'", "version = '1'"));
+    for (what, old, new, ok) in [
+        ("vendored", &base, &vendored, true),
+        ("a feature", &vendored, &turned, false),
+        ("for development", &vendored, &development, true),
+        ("another version", &vendored, &to("two"), false),
+        ("the same elsewhere", &vendored, &to("same"), true),
+        ("other features elsewhere", &vendored, &to("more"), false),
+    ] {
+        let (taken, unsure, said) = fits(&world, &at, old, new, &with);
+        assert_eq!((taken, unsure.is_empty()), (ok, ok), "{what}: {said}{unsure:?}\n{with}");
+    }
+
+    // The same for a path dependency of a member: a folder that moves, and one that was there with another version.
+    let mut moved = base.clone();
+    let text = moved.remove("one/Cargo.toml").unwrap();
+    moved.insert("uno/Cargo.toml", text.clone());
+    let root = moved.get_mut("Cargo.toml").unwrap();
+    *root = root.replace("'one']", "'uno']").replace("path = 'one'", "path = 'uno'");
+    let (taken, unsure, said) = fits(&world, &at, &base, &moved, &lock);
+    assert!(taken && unsure.is_empty(), "{said}{unsure:?}");
+    let mut before = base.clone();
+    before.insert("out2/Cargo.toml", out.replace("0.1.0", "0.2.0"));
+    let mut after = before.clone();
+    let root = after.get_mut("Cargo.toml").unwrap();
+    *root = root.replace("path = 'out'", "path = 'out2'").replace("'crates/out', 'out'", "'crates/out', 'out2'");
+    let (taken, unsure, said) = fits(&world, &at, &before, &after, &lock);
+    assert!(!taken && !unsure.is_empty(), "{said}{unsure:?}");
+
     // Any dependencies before, and any after.
     let (mut same, mut other) = (0, 0);
     for case in 0..CASES * 2 {

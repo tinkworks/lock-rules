@@ -191,11 +191,6 @@ fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Re
     }
 }
 
-/// The path and text of each file, borrowed.
-fn texts(files: &[(String, String)]) -> Vec<(&str, &str)> {
-    files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
-}
-
 /// Both configurations, and what the manifests and cargo's configuration say. Manifests that aren't proven to be the same count
 /// as changed.
 fn policies(
@@ -244,7 +239,8 @@ fn configured(configs: &Result<manifests::Configs, String>, now: &Deny, prefix: 
         return Ok(found);
     };
     let home = configs.home.as_deref();
-    found = cargo_config(&texts(&configs.old), &texts(&configs.new), &folder, home, now).context("cargo's configuration")?;
+    found = cargo_config(&manifests::borrowed(&configs.old), &manifests::borrowed(&configs.new), &folder, home, now)
+        .context("cargo's configuration")?;
     found.unsure.extend(configs.unread.iter().map(|line| harmless(line)));
     Ok(found)
 }
@@ -257,7 +253,8 @@ fn fitting(changed: &Result<manifests::Changed, String>, prefix: &str, lock: &Pa
         // Without a folder in the repository, `configured` says that it can't tell.
         Ok(changed) => {
             if let Some(folder) = workspace(prefix, lock).filter(|_| !(changed.old.is_empty() && changed.new.is_empty())) {
-                found = cargo_manifests(&texts(&changed.old), &texts(&changed.new), &folder, old, new).context("the manifests")?;
+                found = cargo_manifests(&manifests::borrowed(&changed.old), &manifests::borrowed(&changed.new), &folder, old, new)
+                    .context("the manifests")?;
             }
             found.unsure.extend(changed.unread.iter().map(|line| harmless(line)));
         }

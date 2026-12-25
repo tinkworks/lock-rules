@@ -124,6 +124,8 @@ folder, if the change makes a manifest
   or nobody updated it. For a path crate that isn't a member, a change to its own `[features]` or to what is optional counts
   too.
 
+Only the manifests that cargo reads for that workspace count: its members, and the crates that a path or a `[patch]` leads to.
+
 ```console
 $ lock-rules --base origin/main --deny-toml deny.toml
 ! can't tell: the lockfile doesn't fit Cargo.toml, so cargo would change it: app needs itoa 1
@@ -220,7 +222,8 @@ configuration. Pass `None` if the base had none, and `Manifests::Same` only if i
 `Cargo.toml`, `.cargo/config.toml` or `.cargo/config` differs between the two sides. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
 `left` names the checks that are never made here. `cargo_config(&old, &new, "crates/x", None, &deny)` judges a change to cargo's configuration
 files, given as their paths and texts on each side. `cargo_manifests(&old, &new, "crates/x", &old_lock, &new_lock)` finds
-where the lockfile no longer fits the manifests that changed, given in the same way.
+where the lockfile no longer fits the manifests that changed, given in the same way;
+`needs_every_manifest` says when it has to be given the others too.
 
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read
 files, run git, print or exit.
