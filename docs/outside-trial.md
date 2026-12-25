@@ -74,19 +74,48 @@ rustls and gitoxide have a `deny.toml`. The same 50 commits of each main lockfil
 The two it can't tell, ff70660df and d0e5a138a, change the licenses in `deny.toml`, which a lockfile doesn't answer. The duplicates above
 are warnings here, since neither file forbids them.
 
-**Did it pass something that cargo-deny refused?** Not where the answer is known. cargo-deny wasn't run for this trial: it
-starts cargo inside the repository, whose configuration can name programs to run. Both projects run it in their own CI, so
-their published results were read instead (rustls' `audit` job and gitoxide's `policy` job). 42 of the 100 commits have a finished
-one, 30 in rustls and 12 in gitoxide. cargo-deny passed all 42, and so did lock-rules. The other 58 have none, since CI doesn't run on
-every commit of a branch, or it was cancelled. No commit that cargo-deny refused was among them, so this shows no false alarm
-but doesn't test a miss. `tests/cargo_deny.rs` does, on generated changes.
+## Beside cargo-deny
+
+**Did it pass something that cargo-deny refused?** One commit, and not for a ban, a duplicate or a source. cargo-deny 0.22.2 was
+run on the same commits on 2026-12-25, in a throwaway Linux VM (x86-64), with lock-rules built from
+[333c940](https://github.com/tinkworks/lock-rules/commit/333c940) (0.5.6 before its release). cargo-deny starts cargo inside the
+repository, so the cargo configurations of all these commits were read first: none names a program to run.
+
+**By their own `deny.toml`**, rustls and gitoxide, 100 commits: cargo-deny passed 99, and lock-rules passed 97 of those and couldn't
+tell for 2. The other one is gitoxide fcee32f55, whose `Cargo.lock` no longer fits its manifests. With `--locked`,
+cargo-deny can't load it, and lock-rules passes it without a word. Nothing banned is hidden there, but a banned crate that is added
+only to a `Cargo.toml` passes in the same way ([#92](https://github.com/tinkworks/lock-rules/issues/92)).
+
+**By one strict `deny.toml`**, since the other three have none and these two forbid little. It denies every duplicate, also of
+dev-dependencies, and every source but crates.io. It was put into copies of each commit and its parent. cargo-deny
+judged both, and what it finds only after the commit is new. This covers the main lockfile of each, not rustls' `fuzz/`:
+
+| Repository | Commits | cargo-deny finds something new | Of those, lock-rules: exit 1 | exit 2 | exit 0 | cargo-deny can't load it |
+| --- | --- | --- | --- | --- | --- | --- |
+| fd | 50 | 2 | 1 | 1 | 0 | 0 |
+| bat | 50 | 2 | 0 | 2 | 0 | 4 |
+| rustls | 50 | 4 | 0 | 4 | 0 | 0 |
+| gitoxide | 50 | 4 | 0 | 4 | 0 | 1 |
+| nushell | 50 | 2 | 0 | 2 | 0 | 5 |
+| Together | 250 | 14 | 1 | 13 | 0 | 10 |
+
+- **No miss:** lock-rules let none of the 14 pass, and named every duplicate that cargo-deny found.
+- **Few answers:** it ended in `can't tell` on 233 of the 250 and passed 16, 15 of them in fd. All five had duplicates before,
+  and unless the lockfile proves that nothing about them changed, that is the answer. With a configuration this strict, cargo-deny
+  has to run anyway.
+- **Without configuration**, lock-rules reports 13 of the 14. The other one is bat d449ce5b7: both versions of `hashbrown` and `foldhash`
+  were locked before, and the commit makes cargo-deny count them.
+- **The 10 that cargo-deny can't load** (the commit or its parent) are the six lockfiles above that contradict themselves, gitoxide
+  fcee32f55, and three commits whose parent still has such a lockfile.
 
 ## What came of it
 
 - 9 commits in nushell and 1 in rustls' `fuzz/` change where a package comes from and not its version. lock-rules 0.5.4 printed them
   as `reedline 0.53.0 -> 0.53.0`. Now both sources are shown, with their commits
   ([#80](https://github.com/tinkworks/lock-rules/issues/80)).
-- No answer was wrong and no run was slow: the slowest took 144 ms.
+- An ambiguous dependency hid a changed checksum ([#84](https://github.com/tinkworks/lock-rules/issues/84)).
+- `--deny-toml` passes a commit whose lockfile no longer fits its manifests ([#92](https://github.com/tinkworks/lock-rules/issues/92)).
+- No other answer was wrong, nothing crashed and no run was slow: the slowest took 144 ms.
 
 ## Run it again
 
@@ -100,4 +129,17 @@ git log --no-merges --format=%H -50 -- "$lock" | while read -r c; do
 done
 ```
 
-The published results of a commit: `gh api --paginate repos/rustls/rustls/commits/<commit>/check-runs`.
+cargo-deny on a commit that is checked out: `cargo-deny --workspace --all-features --locked check bans sources`. The strict `deny.toml`:
+
+```toml
+[graph]
+all-features = true
+
+[bans]
+multiple-versions = "deny"
+multiple-versions-include-dev = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+```
