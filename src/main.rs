@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use lock_rules::{Denied, Deny, Kind, Lock, Manifests, cargo_config, compare, deny, stale};
+use lock_rules::{Denied, Deny, Kind, Lock, Manifests, cargo_config, cargo_manifests, compare, deny, stale};
 
 #[derive(Parser)]
 #[command(
@@ -127,9 +127,18 @@ fn check_stale(lock: &Path, with: &Path, github: bool) -> anyhow::Result<ExitCod
     Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// The configuration at the base, if it was there, and now, whether a manifest changed, and cargo's own configuration on
-/// both sides, or a line that says why it can't be judged.
-type Policies = (Option<Deny>, Deny, Manifests, Result<manifests::Configs, String>);
+/// What `--deny-toml` judges by.
+struct Policies {
+    /// The configuration at the base, if it was there.
+    before: Option<Deny>,
+    now: Deny,
+    /// Whether a manifest changed.
+    manifests: Manifests,
+    /// cargo's own configuration on both sides, or a line that says why it can't be judged.
+    configs: Result<manifests::Configs, String>,
+    /// The manifests that differ, or such a line.
+    changed: Result<manifests::Changed, String>,
+}
 
 fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     // Started first, so that it's ready when the merge base is known: most of git's time here is starting.
@@ -142,7 +151,8 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
     let manifests = cli.deny_toml.as_ref().map(|_| {
         let (start, head) = (start.clone(), cli.head.as_ref().map(|_| head.clone()));
         let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-        std::thread::spawn(move || manifests::compare(&start, head.as_deref(), home.as_deref()))
+        let folders: Vec<String> = cli.lock.iter().filter_map(|lock| workspace(&prefix, lock)).collect();
+        std::thread::spawn(move || manifests::compare(&start, head.as_deref(), home.as_deref(), &folders))
     });
     let paths: Vec<&PathBuf> = cli.deny_toml.iter().chain(&cli.lock).collect();
     let files = said_about(files, &sides, &paths)?;
@@ -152,7 +162,7 @@ fn check_change(cli: &Cli) -> anyhow::Result<ExitCode> {
         (Some(path), Some(manifests)) => Some(policies(cli, path, &mut files, &start, &head, manifests)?),
         _ => None,
     };
-    if let Some((_, now, ..)) = &policies {
+    if let Some(Policies { now, .. }) = &policies {
         eprintln!("lock-rules: left to cargo-deny: {}", now.left().join(", "));
     }
     for lock in &cli.lock {
@@ -181,13 +191,8 @@ fn new_side(cli: &Cli, files: &mut &[u8], head: &str, path: &Path) -> anyhow::Re
     }
 }
 
-/// The path and text of each file, borrowed.
-fn texts(files: &[(String, String)]) -> Vec<(&str, &str)> {
-    files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
-}
-
-/// Both configurations, whether the manifests are proven to be the same, whatever isn't counts as changed, and cargo's
-/// configuration on both sides.
+/// Both configurations, and what the manifests and cargo's configuration say. Manifests that aren't proven to be the same count
+/// as changed.
 fn policies(
     cli: &Cli,
     path: &Path,
@@ -196,11 +201,10 @@ fn policies(
     head: &str,
     manifests: JoinHandle<manifests::Found>,
 ) -> anyhow::Result<Policies> {
-    let (same, configs) = match manifests.join() {
-        Ok(found) => (found.same, found.configs),
-        Err(_) => (Err(anyhow!("it stopped")), Err(anyhow!("it stopped"))),
-    };
-    let manifests = match same {
+    let stopped = || anyhow!("it stopped");
+    let found = manifests.join();
+    let found = found.unwrap_or_else(|_| manifests::Found { same: Err(stopped()), configs: Err(stopped()), changed: Err(stopped()) });
+    let manifests = match found.same {
         Ok(true) => Manifests::Same,
         Ok(false) => Manifests::Changed,
         Err(e) => {
@@ -213,8 +217,10 @@ fn policies(
     let old = old.map(|text| Deny::parse(&text)).transpose();
     let old = old.with_context(|| format!("{} at {start}, the merge base with {}", path.display(), cli.base))?;
     let now = Deny::parse(&new).with_context(|| format!("{}", path.display()))?;
-    let configs = configs.map_err(|e| format!("can't tell what the change does to cargo's configuration: {}", harmless(&format!("{e:#}"))));
-    Ok((old, now, manifests, configs))
+    let unsure = |what: &str, e: anyhow::Error| format!("can't tell what the change does to {what}: {}", harmless(&format!("{e:#}")));
+    let configs = found.configs.map_err(|e| unsure("cargo's configuration", e));
+    let changed = found.changed.map_err(|e| unsure("the manifests", e));
+    Ok(Policies { before: old, now, manifests, configs, changed })
 }
 
 /// What the change to cargo's own configuration does to the workspace of a lockfile. `prefix` is the current folder's path
@@ -233,8 +239,26 @@ fn configured(configs: &Result<manifests::Configs, String>, now: &Deny, prefix: 
         return Ok(found);
     };
     let home = configs.home.as_deref();
-    found = cargo_config(&texts(&configs.old), &texts(&configs.new), &folder, home, now).context("cargo's configuration")?;
+    found = cargo_config(&manifests::borrowed(&configs.old), &manifests::borrowed(&configs.new), &folder, home, now)
+        .context("cargo's configuration")?;
     found.unsure.extend(configs.unread.iter().map(|line| harmless(line)));
+    Ok(found)
+}
+
+/// Whether a lockfile still fits the manifests that the change touches.
+fn fitting(changed: &Result<manifests::Changed, String>, prefix: &str, lock: &Path, old: &Lock, new: &Lock) -> anyhow::Result<Denied> {
+    let mut found = Denied::default();
+    match changed {
+        Err(line) => found.unsure.push(line.clone()),
+        // Without a folder in the repository, `configured` says that it can't tell.
+        Ok(changed) => {
+            if let Some(folder) = workspace(prefix, lock).filter(|_| !(changed.old.is_empty() && changed.new.is_empty())) {
+                let (was, is) = (manifests::borrowed(&changed.old), manifests::borrowed(&changed.new));
+                found = cargo_manifests(&was, &is, &folder, changed.home.as_deref(), old, new).context("the manifests")?;
+            }
+            found.unsure.extend(changed.unread.iter().map(|line| harmless(line)));
+        }
+    }
     Ok(found)
 }
 
@@ -264,7 +288,7 @@ fn judge(
     let (new, old) = (new?, old?);
     let mut warn: Vec<Kind> = cli.warn.iter().map(|&kind| kind.into()).collect();
     let mut denied = Denied::default();
-    if let Some((before, now, manifests, configs)) = policies {
+    if let Some(Policies { before, now, manifests, configs, changed }) = policies {
         // These two are the configuration's to judge, by its own exceptions.
         warn.extend([Kind::Duplicate, Kind::Source]);
         denied = deny(&old, before.as_ref(), &new, now, *manifests).with_context(|| format!("{}", lock.display()))?;
@@ -272,6 +296,7 @@ fn judge(
         denied.problems.append(&mut configured.problems);
         denied.warnings.append(&mut configured.warnings);
         denied.unsure.append(&mut configured.unsure);
+        denied.unsure.append(&mut fitting(changed, prefix, lock, &old, &new)?.unsure);
     }
     let mut report = compare(&old, &new, &cli.allow_duplicate, &warn).with_context(|| format!("{}", lock.display()))?;
     report.warnings.append(&mut denied.warnings);

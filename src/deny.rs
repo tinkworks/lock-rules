@@ -15,6 +15,7 @@
 
 mod cargo;
 mod config;
+mod manifest;
 mod source;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -25,6 +26,7 @@ use semver::Version;
 pub use cargo::cargo_config;
 pub use config::Deny;
 use config::{Level, PackageSpec, Part, shown};
+pub use manifest::{cargo_manifests, needs_every_manifest};
 use source::{Source, Spec};
 
 use crate::diff::{Lock, Room, cut, origin, with_checksums};

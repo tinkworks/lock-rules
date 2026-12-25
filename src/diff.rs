@@ -23,6 +23,21 @@ struct File {
     root: Option<IgnoredAny>,
     #[serde(default)]
     metadata: HashMap<String, toml::Value>,
+    #[serde(default)]
+    patch: Patch,
+}
+
+#[derive(Default, Deserialize)]
+struct Patch {
+    #[serde(default)]
+    unused: Vec<Unused>,
+}
+
+/// A crate from a `[patch]` that no package uses.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Unused {
+    pub(crate) name: String,
+    pub(crate) source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +64,7 @@ pub struct Lock {
     /// The packages of each name, by version. A name can have thousands of versions in a crafted file.
     by_name: HashMap<String, BTreeMap<String, Vec<usize>>>,
     pub(crate) packages: Vec<Package>,
+    pub(crate) unused: Vec<Unused>,
     /// For each package.
     pub(crate) versions: Vec<Version>,
     /// For each package, where its name comes in name order: much faster to sort by than the name.
@@ -172,7 +188,13 @@ impl Lock {
         }
         let ranks: HashMap<&str, usize> = crates.keys().enumerate().map(|(rank, name)| (name.as_str(), rank)).collect();
         let rank = file.package.iter().map(|p| ranks[p.name.as_str()]).collect();
-        Ok(Self { crates, by_name, packages: file.package, versions: parsed, rank })
+        Ok(Self { crates, by_name, packages: file.package, unused: file.patch.unused, versions: parsed, rank })
+    }
+
+    /// A lockfile without packages.
+    pub(crate) fn empty() -> Self {
+        let (crates, by_name) = (BTreeMap::new(), HashMap::new());
+        Self { crates, by_name, packages: Vec::new(), unused: Vec::new(), versions: Vec::new(), rank: Vec::new() }
     }
 
     fn sources(&self) -> BTreeSet<&str> {
@@ -311,7 +333,7 @@ fn order(version: &str) -> Option<Version> {
 
 /// A source without its commit: an entry in `dependencies` has none. The commit comes after the last `#`, since a version 3
 /// lockfile writes a branch's own `#` as it is.
-fn no_commit(source: &str) -> &str {
+pub(crate) fn no_commit(source: &str) -> &str {
     source.rsplit_once('#').map_or(source, |(source, _)| source)
 }
 

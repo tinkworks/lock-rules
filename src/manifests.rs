@@ -19,7 +19,8 @@
 //! `CARGO_HOME`: cargo reads its configuration there whatever marks it. A file's mode doesn't count: cargo reads the same bytes.
 //!
 //! The same lists give the texts of cargo's configuration on both sides, for [`lock_rules::cargo_config`]: every
-//! `.cargo/config.toml` and `.cargo/config`, and the `config.toml` and `config` of a `CARGO_HOME` inside the repository.
+//! `.cargo/config.toml` and `.cargo/config`, and the `config.toml` and `config` of a `CARGO_HOME` inside the repository. And they
+//! give the texts of each `Cargo.toml` that differs, for [`lock_rules::cargo_manifests`], with those of the configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -28,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, anyhow, bail, ensure};
+use lock_rules::needs_every_manifest;
 
 /// How a `CACHEDIR.TAG` starts. cargo writes one into the folder it builds in.
 const CACHE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
@@ -75,10 +77,24 @@ pub(crate) struct Configs {
     pub(crate) home: Option<String>,
 }
 
-/// Whether the manifests are proven to be the same, or why that can't be proven, and cargo's configuration on both sides.
+/// The `Cargo.toml` files that differ, and those beside the lockfiles, as paths and texts, or all of them if the others matter
+/// too ([`needs_every_manifest`]), with cargo's configuration. Empty if none of all these differs.
+#[derive(Default)]
+pub(crate) struct Changed {
+    pub(crate) old: Vec<(String, String)>,
+    pub(crate) new: Vec<(String, String)>,
+    /// What can't be judged, as lines that say why.
+    pub(crate) unread: Vec<String>,
+    /// The folder of a `CARGO_HOME` inside the repository.
+    pub(crate) home: Option<String>,
+}
+
+/// Whether the manifests are proven to be the same, or why that can't be proven, and on both sides cargo's configuration and
+/// the manifests that differ.
 pub(crate) struct Found {
     pub(crate) same: anyhow::Result<bool>,
     pub(crate) configs: anyhow::Result<Configs>,
+    pub(crate) changed: anyhow::Result<Changed>,
 }
 
 /// The files of one side. Paths start at the repository's root and have `/` between their parts.
@@ -97,11 +113,12 @@ struct Side {
 }
 
 /// Whether the manifests are proven to be the same at `start` and at `head`, or on the disk without one, and cargo's
-/// configuration on both. `home` is `CARGO_HOME`, which counts if it is inside the repository.
-pub(crate) fn compare(start: &str, head: Option<&str>, home: Option<&Path>) -> Found {
+/// configuration on both. `home` is `CARGO_HOME`, which counts if it is inside the repository. `folders` are those of the
+/// lockfiles.
+pub(crate) fn compare(start: &str, head: Option<&str>, home: Option<&Path>, folders: &[String]) -> Found {
     match sides(start, head, home) {
-        Ok((old, new)) => Found { same: same(&old, &new), configs: configs(&old, &new) },
-        Err(e) => Found { configs: Err(anyhow!("{e:#}")), same: Err(e) },
+        Ok((old, new)) => Found { same: same(&old, &new), configs: configs(&old, &new), changed: changed(&old, &new, folders) },
+        Err(e) => Found { configs: Err(anyhow!("{e:#}")), changed: Err(anyhow!("{e:#}")), same: Err(e) },
     }
 }
 
@@ -166,11 +183,42 @@ fn configs(old: &Side, new: &Side) -> anyhow::Result<Configs> {
     Ok(found)
 }
 
+/// The path and text of each file, borrowed.
+pub(crate) fn borrowed(files: &[(String, String)]) -> Vec<(&str, &str)> {
+    files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
+}
+
+/// The manifests that differ, read on both sides, with those beside the lockfiles and cargo's configuration, whose `[patch]`
+/// counts as the manifest's does.
+fn changed(old: &Side, new: &Side, folders: &[String]) -> anyhow::Result<Changed> {
+    let differs = |path: &str| old.manifests.get(path) != new.manifests.get(path);
+    let beside = |path: &str| folders.iter().any(|folder| path.rsplit_once('/').map_or("", |(at, _)| at) == folder);
+    let config = |path: &str| new.names.config(path);
+    let mut found = Changed { home: new.names.home.clone(), ..Changed::default() };
+    for (path, to) in new.links.iter().filter(|link| is(&link.0, "Cargo.toml") && !old.links.contains(link)) {
+        found.unread.push(format!("can't tell: {path} is a link to {to}, and the manifest behind it isn't looked at here"));
+    }
+    if old.manifests != new.manifests {
+        let wanted = |path: &str| config(path) || beside(path) || differs(path);
+        (found.old, found.new) = (old.texts(wanted)?, new.texts(wanted)?);
+        let every = |folder: &String| needs_every_manifest(&borrowed(&found.old), &borrowed(&found.new), folder, found.home.as_deref());
+        if folders.iter().any(every) {
+            (found.old, found.new) = (old.texts(|_| true)?, new.texts(|_| true)?);
+        }
+    }
+    Ok(found)
+}
+
 impl Side {
     /// The path and text of each configuration.
     fn configs(&self) -> anyhow::Result<Vec<(String, String)>> {
+        self.texts(|path| self.names.config(path))
+    }
+
+    /// The path and text of each manifest or configuration that is wanted.
+    fn texts(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Vec<(String, String)>> {
         let (paths, ids): (Vec<&String>, Vec<&str>) =
-            self.manifests.iter().filter(|(path, _)| self.names.config(path)).map(|(path, id)| (path, id.as_str())).unzip();
+            self.manifests.iter().filter(|(path, _)| wanted(path)).map(|(path, id)| (path, id.as_str())).unzip();
         let texts = match &self.root {
             Some(root) => {
                 paths.iter().map(|path| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"))).collect()

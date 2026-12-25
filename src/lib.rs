@@ -37,7 +37,7 @@ mod deny;
 mod diff;
 mod stale;
 
-pub use deny::{Denied, Deny, Manifests, cargo_config, deny};
+pub use deny::{Denied, Deny, Manifests, cargo_config, cargo_manifests, deny, needs_every_manifest};
 pub use diff::{Kind, Lock, Report, compare};
 pub use stale::{Stale, stale};
 
