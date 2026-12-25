@@ -54,7 +54,8 @@ The other one, 06a704e3c in rustls' `fuzz/Cargo.lock`, takes `rustls-webpki` fro
 
 The first six are lockfiles that contradict themselves, so exit 2 is the right answer. It is also all that lock-rules says about them: in
 c5e6f6aae the checksum of `smallvec` 1.13.2 changes too, to one that isn't the one on crates.io, and the message names only
-`mio`. The checksum is gone again in 69f40d9d8, which regenerates the lockfile.
+`mio`. The checksum is gone again in 69f40d9d8, which regenerates the lockfile. Since this trial, the message names such a
+checksum too ([#84](https://github.com/tinkworks/lock-rules/issues/84)).
 
 ### Checked by a second program
 

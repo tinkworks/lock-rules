@@ -27,7 +27,7 @@ pub use config::Deny;
 use config::{Level, PackageSpec, Part, shown};
 use source::{Source, Spec};
 
-use crate::diff::{Lock, Room, cut, origin};
+use crate::diff::{Lock, Room, cut, origin, with_checksums};
 use crate::{Error, diff::Package};
 
 /// The most steps one lockfile can take: entries times packages can be billions in crafted files. The lockfiles and
@@ -669,11 +669,13 @@ fn judge<'a>(lock: &'a Lock, deny: &'a Deny) -> Result<Judge<'a>, Error> {
 /// things that cargo-deny only warns about can go unseen: a skip and a skip-tree that only crates use which don't count.
 ///
 /// Fails if an entry in a package's `dependencies` matches no package, or several, if a package's version isn't one, if the
-/// two texts take too many steps to compare, or if the answer would hold more than 4 MB of text.
+/// two texts take too many steps to compare, or if the answer would hold more than 4 MB of text. If one of the lockfiles
+/// can't be judged on its own, the error also names each checksum that changed without its version.
 pub fn deny(old: &Lock, old_deny: Option<&Deny>, new: &Lock, new_deny: &Deny, manifests: Manifests) -> Result<Denied, Error> {
     let nothing = Deny::parse("")?;
-    let mut before = judge(old, old_deny.unwrap_or(&nothing))?;
-    let mut after = judge(new, new_deny)?;
+    let hides_no_checksum = |why| with_checksums(why, old, new);
+    let mut before = judge(old, old_deny.unwrap_or(&nothing)).map_err(hides_no_checksum)?;
+    let mut after = judge(new, new_deny).map_err(hides_no_checksum)?;
     let (was, mut found) = (std::mem::take(&mut before.found), std::mem::take(&mut after.found));
     let mut known: BTreeMap<&About, Vec<&Finding>> = BTreeMap::new();
     for finding in was.iter().filter(|_| old_deny.is_some()) {

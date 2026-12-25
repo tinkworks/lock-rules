@@ -449,6 +449,42 @@ fn an_error_is_one_command_on_stderr_with_github() {
 }
 
 #[test]
+fn an_ambiguous_dependency_hides_no_changed_checksum() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ambiguous");
+    let _ = std::fs::remove_dir_all(&root);
+    let package = |name: &str, version: &str, checksum: &str| {
+        let source = "registry+https://github.com/rust-lang/crates.io-index";
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{source}\"\nchecksum = \"{checksum}\"\n")
+    };
+    let app = "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"mio\", \"smallvec\"]\n";
+    let good = app.to_owned() + &package("mio", "0.8.0", "a") + &package("smallvec", "1.13.2", "b");
+    let bad = app.to_owned() + &package("mio", "0.8.0", "a") + &package("mio", "1.0.0", "c") + &package("smallvec", "1.13.2", "d");
+    put(&root, "deny.toml", "");
+    put(&root, "Cargo.lock", &good);
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+    put(&root, "Cargo.lock", &bad);
+    git(&root, &["commit", "-qam", "two"]);
+
+    let reason = "\"mio\", a dependency of app 0.1.0, matches 2 packages; \
+                  smallvec 1.13.2: the checksum changed but the version didn't\n";
+    let args = ["--base", "HEAD^", "--head", "HEAD"];
+    assert_eq!(lock_rules(&root, &args), (Some(2), String::new(), format!("lock-rules: Cargo.lock: {reason}")));
+    let (code, out, err) = lock_rules(&root, &[&args[..], &["--github"]].concat());
+    assert_eq!((code, out, err), (Some(2), String::new(), format!("::error title=lock-rules::Cargo.lock: {reason}")));
+    let (code, _, err) = lock_rules(&root, &[&args[..], &["--deny-toml", "deny.toml"]].concat());
+    assert_eq!(code, Some(2));
+    assert!(err.ends_with(&format!("lock-rules: Cargo.lock: {reason}")), "{err}");
+
+    // The way back: only --deny-toml reads the dependencies of the old side.
+    put(&root, "Cargo.lock", &good);
+    let (code, _, err) = lock_rules(&root, &["--deny-toml", "deny.toml"]);
+    assert_eq!(code, Some(2));
+    assert!(err.ends_with(&format!("lock-rules: Cargo.lock: {reason}")), "{err}");
+}
+
+#[test]
 fn a_lockfile_with_a_forged_command_in_a_name_is_refused() {
     let root = repo("forged", &["a"]);
     std::fs::write(root.join("Cargo.lock"), "version = 4\n[[package]]\nname = \"x\\n::error::forged\"\nversion = \"1.0.0\"\n")
