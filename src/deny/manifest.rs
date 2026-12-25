@@ -103,19 +103,20 @@ struct Need<'a> {
     name: &'a str,
     version: Option<&'a str>,
     from: From<'a>,
-    /// The path of a local one, and whether it starts at the workspace's root and not at the manifest.
-    path: Option<(&'a str, bool)>,
+    /// The path of a local one, after the folder that it starts at.
+    path: Option<(&'a str, &'a str)>,
     optional: bool,
     /// What it turns on, `default` too unless that is turned off.
     features: BTreeSet<&'a str>,
 }
 
 impl<'a> Need<'a> {
-    fn of(key: &'a str, spec: &'a Value, root: Option<&'a Table>) -> Self {
+    /// `at` is the folder of the manifest, and `home` the folder and the manifest of the workspace it belongs to.
+    fn of(key: &'a str, spec: &'a Value, at: &'a str, home: Option<(&'a str, &'a Table)>) -> Self {
         let inherits = spec.get("workspace").and_then(Value::as_bool) == Some(true);
-        let shared = || root?.get("workspace")?.get("dependencies")?.get(key);
-        // One that the workspace doesn't have is no manifest that cargo reads, or belongs to another workspace.
-        let base = if inherits { shared().unwrap_or(spec) } else { spec };
+        let shared = || home.and_then(|(at, home)| Some((at, home.get("workspace")?.get("dependencies")?.get(key)?)));
+        // cargo doesn't read a manifest that takes what its workspace doesn't have.
+        let (at, base) = if inherits { shared().unwrap_or((at, spec)) } else { (at, spec) };
         let mut features: BTreeSet<&str> = [base, spec].into_iter().flat_map(|spec| texts(spec.get("features"))).collect();
         let default = |spec: &Value| ["default-features", "default_features"].iter().find_map(|key| spec.get(key)?.as_bool());
         if default(base) != Some(false) || inherits && default(spec) == Some(true) {
@@ -126,10 +127,18 @@ impl<'a> Need<'a> {
             name: base.get("package").and_then(Value::as_str).unwrap_or(key),
             version: base.as_str().or_else(|| base.get("version")?.as_str()),
             from: From::of(base),
-            path: base.get("path").and_then(Value::as_str).map(|path| (path, inherits)),
+            path: base.get("path").and_then(Value::as_str).map(|path| (at, path)),
             optional: spec.get("optional").and_then(Value::as_bool) == Some(true),
             features,
         }
+    }
+
+    /// The manifest that a path leads to, if that is in the repository.
+    fn leads(&self) -> Option<String> {
+        let (at, to) = self.path?;
+        let mut at = joined(at, to)?;
+        at.push("Cargo.toml".into());
+        Some(at.join("/"))
     }
 
     /// Whether a version is one that it takes. A requirement that isn't one takes none.
@@ -246,7 +255,7 @@ impl<'a> Side<'a> {
         let folders = |key| texts(side.workspace().and_then(|workspace| workspace.get(key))).filter_map(|at| joined(folder, at)).collect();
         (side.listed, side.left_out) = (folders("members"), folders("exclude"));
         side.members = side.reached(files.iter().map(|(path, _)| (*path).to_owned()).filter(|path| side.named(path)).collect(), true);
-        let patches = side.patches().into_iter().filter_map(|patch| side.leads("", &patch));
+        let patches = side.patches().into_iter().filter_map(|patch| patch.leads());
         side.used = side.reached(side.members.iter().cloned().chain(patches).collect(), false);
         Ok(side)
     }
@@ -256,9 +265,9 @@ impl<'a> Side<'a> {
     fn reached(&self, mut todo: Vec<String>, members: bool) -> BTreeSet<String> {
         let mut seen = BTreeSet::new();
         while let Some(path) = todo.pop() {
-            if let Some(table) = self.manifests.get(path.as_str()).filter(|_| !seen.contains(&path)) {
-                let needs = self.asked(table, members || self.members.contains(&path));
-                let next = needs.iter().filter_map(|need| self.leads(&path, need));
+            if let Some((at, table)) = self.manifests.get_key_value(path.as_str()).filter(|_| !seen.contains(&path)) {
+                let needs = self.asked(at, table, members || self.members.contains(&path));
+                let next = needs.iter().filter_map(Need::leads);
                 todo.extend(next.filter(|next| !members || self.named(next) || self.joins(next)));
             }
             seen.insert(path);
@@ -268,19 +277,36 @@ impl<'a> Side<'a> {
 
     /// Whether a path dependency of a member is one too.
     fn joins(&self, path: &str) -> bool {
-        let inside = self.folder.is_empty() || path.strip_prefix(self.folder).is_some_and(|rest| rest.starts_with('/'));
-        let above = |other: &str| folder(other).is_empty() || path.strip_prefix(folder(other)).is_some_and(|rest| rest.starts_with('/'));
-        let nearer = |other: &str| folder(other).len() > self.folder.len() && above(other);
-        let own = self.manifests.iter().any(|(other, table)| nearer(other) && table.contains_key("workspace"));
-        self.workspace().is_some() && inside && !self.excluded(path) && !own
+        self.home(path).is_some_and(|(at, _)| at == self.folder)
     }
 
-    /// The manifest that a path dependency of the one at `path` leads to, if that is in the repository.
-    fn leads(&self, path: &str, need: &Need) -> Option<String> {
-        let (to, shared) = need.path?;
-        let mut at = joined(if shared || path.is_empty() { self.folder } else { folder(path) }, to)?;
-        at.push("Cargo.toml".into());
-        Some(at.join("/"))
+    /// The folder and the manifest of the workspace that a manifest belongs to: its own, the one it names, or the nearest one
+    /// above it, if that doesn't exclude it.
+    fn home(&self, path: &str) -> Option<(&str, &Table)> {
+        let own = self.manifests.get_key_value(path).filter(|(_, table)| table.contains_key("workspace"));
+        if let Some((path, table)) = own {
+            return Some((folder(path), table));
+        }
+        let at = joined(folder(path), "")?;
+        let root = |folder: &[String]| {
+            let path = folder.iter().map(String::as_str).chain(["Cargo.toml"]).collect::<Vec<_>>().join("/");
+            self.manifests.get_key_value(path.as_str()).filter(|(_, table)| table.contains_key("workspace"))
+        };
+        let package = |table: &Table| table.get("package")?.get("workspace")?.as_str().and_then(|to| joined(folder(path), to));
+        if let Some(named) = self.manifests.get(path).and_then(package) {
+            return root(&named).map(|(path, table)| (folder(path), table));
+        }
+        let (found, table) = (0..at.len()).rev().find_map(|parts| root(at.get(..parts)?))?;
+        let found = folder(found);
+        let excluded = || {
+            let workspace = table.get("workspace");
+            let lists = |key, whole: bool| {
+                let mut entries = texts(workspace.and_then(|workspace| workspace.get(key))).filter_map(|entry| joined(found, entry));
+                entries.any(|entry| if whole { at == entry } else { at.starts_with(&entry) })
+            };
+            lists("exclude", false) && !lists("members", true)
+        };
+        (!excluded()).then_some((found, table))
     }
 
     /// The manifest beside the lockfile.
@@ -306,13 +332,13 @@ impl<'a> Side<'a> {
         joined(folder(path), "").is_some_and(|at| self.left_out.iter().any(|entry| at.starts_with(entry)))
     }
 
-    /// The name and the version of the package in a manifest; no version if it takes that from another workspace.
-    fn package<'t>(&'t self, table: &'t Table) -> Option<(&'t str, Option<&'t str>)> {
+    /// The name and the version of the package in a manifest; no version if its workspace, which should have it, doesn't.
+    fn package<'t>(&'t self, path: &str, table: &'t Table) -> Option<(&'t str, Option<&'t str>)> {
         let package = table.get("package").or_else(|| table.get("project"))?;
         let version = match package.get("version") {
             None => Some("0.0.0"),
             Some(Value::String(version)) => Some(version.as_str()),
-            Some(_) => self.workspace().and_then(|workspace| workspace.get("package")?.get("version")?.as_str()),
+            Some(_) => self.home(path).and_then(|(_, home)| home.get("workspace")?.get("package")?.get("version")?.as_str()),
         };
         Some((package.get("name")?.as_str()?, version))
     }
@@ -324,17 +350,18 @@ impl<'a> Side<'a> {
     }
 
     /// The dependencies that a manifest asks for, as far as they count for its crate.
-    fn needs<'t>(&'t self, path: &str, table: &'t Table) -> Vec<Need<'t>> {
-        self.asked(table, self.members.contains(path))
+    fn needs<'t>(&'t self, path: &'t str, table: &'t Table) -> Vec<Need<'t>> {
+        self.asked(path, table, self.members.contains(path))
     }
 
     /// The dependencies in a manifest, with those for development or without.
-    fn asked<'t>(&'t self, table: &'t Table, dev: bool) -> Vec<Need<'t>> {
+    fn asked<'t>(&'t self, path: &'t str, table: &'t Table, dev: bool) -> Vec<Need<'t>> {
         let targets = table.get("target").and_then(Value::as_table).into_iter().flat_map(Table::values).filter_map(Value::as_table);
         let kinds = if dev { KINDS } else { KINDS.get(2..).unwrap_or_default() };
         let tables = std::iter::once(table).chain(targets);
         let lists = tables.flat_map(|table| kinds.iter().filter_map(|kind| table.get(*kind)?.as_table()));
-        let mut found: Vec<Need> = lists.flatten().map(|(key, spec)| Need::of(key, spec, self.root())).collect();
+        let (at, home) = (folder(path), self.home(path));
+        let mut found: Vec<Need> = lists.flatten().map(|(key, spec)| Need::of(key, spec, at, home)).collect();
         // `serde/derive`, and `serde?/derive`, turns on a feature of a dependency.
         let lists = table.get("features").and_then(Value::as_table).into_iter().flat_map(Table::values);
         let mut more: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -350,13 +377,36 @@ impl<'a> Side<'a> {
     /// The `[patch]` entries of the workspace. A dependency of the same name can be locked as one says.
     fn patches(&self) -> Vec<Need<'_>> {
         let sources = self.root().and_then(|root| root.get("patch")?.as_table()).into_iter().flat_map(Table::values);
-        sources.filter_map(Value::as_table).flatten().map(|(key, spec)| Need::of(key, spec, None)).collect()
+        sources.filter_map(Value::as_table).flatten().map(|(key, spec)| Need::of(key, spec, self.folder, None)).collect()
     }
 
     /// Whether the lockfile holds what a `[patch]` entry names, used or not.
     fn patched(&self, patch: &Need) -> bool {
         let used = self.lock.packages.iter().filter(|p| p.name == patch.name).any(|p| patch.from.fits(p.source.as_deref()));
         used || self.lock.unused.iter().any(|p| p.name == patch.name && patch.from.fits(p.source.as_deref()))
+    }
+
+    /// Whether the lockfile has a crate as this entry says though no `[patch]` does any more: a published crate can't need a
+    /// local one or one from git by itself, and one from git can't need a local one. Manifests say what our own crates need.
+    fn leftover(&self, patch: &Need) -> bool {
+        let is = |name: &str, source: Option<&str>| name == patch.name && patch.from.fits(source);
+        let odd = |source: &str| patch.from == From::Path || !source.starts_with("git+") || !patch.from.fits(Some(source));
+        let above = self.lock.packages.iter().zip(&self.below).filter(|(p, _)| p.source.as_deref().is_some_and(odd));
+        let held = above.flat_map(|(_, below)| below).map(|&j| &self.lock.packages[j]).any(|p| is(&p.name, p.source.as_deref()));
+        held || self.lock.unused.iter().any(|p| is(&p.name, p.source.as_deref()))
+    }
+
+    /// Whether a published version is locked that this new entry should have replaced, since they are compatible.
+    fn passed_over(&self, patch: &Need, was: &Self) -> bool {
+        let versions = |side: &Self| {
+            let of = |(p, version): (&crate::diff::Package, &Version)| (p.name == patch.name).then(|| (version.clone(), p.source.clone()));
+            side.lock.packages.iter().zip(&side.lock.versions).filter_map(of).collect::<BTreeSet<_>>()
+        };
+        let locked = versions(self);
+        let (there, others): (Vec<_>, Vec<_>) = locked.iter().partition(|(_, source)| patch.from.fits(source.as_deref()));
+        let takes = |other: &Version| VersionReq::parse(&other.to_string()).is_ok_and(|req| there.iter().any(|(is, _)| req.matches(is)));
+        let published = |source: Option<&str>| source.is_some_and(|source| !source.starts_with("git+"));
+        locked == versions(was) && others.iter().any(|(other, source)| published(source.as_deref()) && takes(other))
     }
 
     /// Where a manifest and the lockfile don't fit together.
@@ -366,7 +416,7 @@ impl<'a> Side<'a> {
             let missing = self.patches().into_iter().filter(|patch| !self.patched(patch));
             found.extend(missing.map(|patch| format!("[patch] has {}", patch.shown())));
         }
-        let Some((name, version)) = self.package(table) else { return Ok(found) };
+        let Some((name, version)) = self.package(path, table) else { return Ok(found) };
         let own = self.own(name);
         let same = own.iter().copied().find(|&i| version.is_none_or(|version| self.lock.packages[i].version == version));
         if same.is_none() && (!own.is_empty() || self.named(path)) {
@@ -428,56 +478,75 @@ impl<'a> Side<'a> {
     /// The manifest of a crate that is used here: at the same path, or else in another folder.
     fn before(&self, path: &str, name: Option<&str>) -> Option<(&str, &Table)> {
         let used = || self.manifests.iter().filter(|(at, _)| self.used.contains(**at)).map(|(at, table)| (*at, table));
-        let same = |table: &Table| name.is_some() && self.package(table).map(|(name, _)| name) == name;
-        used().find(|(at, _)| *at == path).or_else(|| used().find(|(_, table)| same(table)))
+        let same = |at: &str, table: &Table| name.is_some() && self.package(at, table).map(|(name, _)| name) == name;
+        used().find(|(at, _)| *at == path).or_else(|| used().find(|(at, table)| same(at, table)))
     }
 
-    /// What the lockfile says about a dependency of a package: each version, its source and what it needs.
-    fn entries(&self, package: &str, dependency: &str) -> BTreeSet<Entry<'_>> {
-        let below = self.own(package).into_iter().flat_map(|i| &self.below[i]).map(|&j| (j, &self.lock.packages[j]));
+    /// What the lockfile says about a dependency of a package: each version that fits, its source and what it needs.
+    fn entries(&self, package: &str, need: &Need) -> BTreeSet<Entry<'_>> {
+        let patches: Vec<From> = self.patches().iter().filter(|patch| patch.name == need.name).map(|patch| patch.from).collect();
+        let fits = |j: usize| {
+            let (p, version) = (&self.lock.packages[j], &self.lock.versions[j]);
+            let from = || std::iter::once(&need.from).chain(&patches).any(|from| from.fits(p.source.as_deref()));
+            p.name == need.name && need.takes(version) && from()
+        };
+        let below = self.own(package).into_iter().flat_map(|i| &self.below[i]).copied().filter(|&j| fits(j));
         let needs =
             |j: usize| self.below[j].iter().map(|&k| &self.lock.packages[k]).map(|p| (p.name.as_str(), p.version.as_str())).collect();
-        below.filter(|(_, p)| p.name == dependency).map(|(j, p)| (p.version.as_str(), p.source.as_deref(), needs(j))).collect()
+        below.map(|j| (j, &self.lock.packages[j])).map(|(j, p)| (p.version.as_str(), p.source.as_deref(), needs(j))).collect()
     }
+}
+
+/// One dependency can be in several tables, and then all its features count.
+fn joined_up(needs: Vec<Need<'_>>) -> Vec<Need<'_>> {
+    let mut found: Vec<Need> = Vec::new();
+    let mut at = BTreeMap::new();
+    for need in needs {
+        let i = *at.entry((need.key, need.name, need.version)).or_insert(found.len());
+        match found.get_mut(i) {
+            Some(there) => there.features.extend(need.features),
+            None => found.push(need),
+        }
+    }
+    found
 }
 
 /// What a manifest changes about its dependencies without a trace in the lockfile, which would look the same if it was right
 /// and if nobody updated it.
 fn unseen(path: &str, after: &Table, was: &Side, is: &Side) -> Vec<String> {
-    let Some((name, _)) = is.package(after) else { return Vec::new() };
+    let Some((name, _)) = is.package(path, after) else { return Vec::new() };
     let Some((from, before)) = was.before(path, Some(name)) else { return Vec::new() };
-    let mut old: BTreeMap<&str, (BTreeSet<&str>, From)> = BTreeMap::new();
-    for need in was.needs(from, before) {
-        old.entry(need.name).or_insert_with(|| (BTreeSet::new(), need.from)).0.extend(need.features);
-    }
-    let mut now: BTreeMap<&str, (BTreeSet<&str>, From)> = BTreeMap::new();
-    for need in is.needs(path, after) {
-        // A member has all its features on already.
-        if !is.leads(path, &need).is_some_and(|to| is.members.contains(&to)) {
-            now.entry(need.name).or_insert_with(|| (BTreeSet::new(), need.from)).0.extend(need.features);
-        }
-    }
+    let old = joined_up(was.needs(from, before));
+    // A member has all its features on already.
+    let member = |need: &Need| need.leads().is_some_and(|to| is.members.contains(&to));
+    let now = joined_up(is.needs(path, after)).into_iter().filter(|need| !member(need));
     let mut found = Vec::new();
     let same = !was.own(name).is_empty() && !is.own(name).is_empty() && was.below(name) == is.below(name);
     if same && !is.members.contains(path) && was.features(from, before) != is.features(path, after) {
         found.push(shown(&format!("other features or optional dependencies in {name}")));
     }
-    for (dependency, (features, from)) in now {
-        let Some((had, came)) = old.get(dependency) else { continue };
-        let new: Vec<&str> = features.difference(had).copied().collect();
-        let moved = matches!((came, from), (From::Registry(Some(was)), From::Registry(Some(is))) if *was != is);
-        if new.is_empty() && !moved {
+    for need in now {
+        // The one of the same name in the manifest, or else one that is locked as the same crate.
+        let named = old.iter().filter(|other| other.name == need.name);
+        let entries = is.entries(name, &need);
+        let same = |other: &&Need| (other.key, other.name) == (need.key, need.name);
+        let locked = |other: &Need| !was.entries(name, other).is_disjoint(&entries);
+        let had: Vec<&Need> = if old.iter().any(|other| same(&other)) {
+            old.iter().filter(same).collect()
+        } else {
+            named.filter(|other| locked(other)).collect()
+        };
+        if had.is_empty() || entries.is_empty() || entries != was.entries(name, &need) {
             continue;
         }
-        let entries = is.entries(name, dependency);
-        if entries.is_empty() || entries != was.entries(name, dependency) {
-            continue;
-        }
+        let new: Vec<&str> =
+            need.features.iter().copied().filter(|feature| !had.iter().any(|had| had.features.contains(feature))).collect();
         if !new.is_empty() {
-            found.push(shown(&format!("{dependency} with {}", cut(&new))));
+            found.push(shown(&format!("{} with {}", need.name, cut(&new))));
         }
-        if moved {
-            found.push(shown(&format!("{dependency} from another registry")));
+        let moved = |had: &&Need| matches!((had.from, need.from), (From::Registry(Some(was)), From::Registry(Some(is))) if was != is);
+        if had.iter().all(moved) {
+            found.push(shown(&format!("{} from another registry", need.name)));
         }
     }
     found
@@ -494,9 +563,9 @@ pub fn needs_every_manifest(old: &[(&str, &str)], new: &[(&str, &str)], folder: 
     let none = Lock::empty();
     let (Ok(was), Ok(is)) = (Side::new(old, folder, &none), Side::new(new, folder, &none)) else { return true };
     let local = |side: &Side, path: &str| -> BTreeSet<(Option<String>, Vec<String>)> {
-        let needs = side.manifests.get(path).map_or_default(|table| side.asked(table, true));
+        let needs = side.manifests.get_key_value(path).map_or_default(|(path, table)| side.asked(path, table, true));
         let local = needs.iter().filter(|need| need.path.is_some());
-        local.map(|need| (side.leads(path, need), need.features.iter().map(|&name| name.to_owned()).collect())).collect()
+        local.map(|need| (need.leads(), need.features.iter().map(|&name| name.to_owned()).collect())).collect()
     };
     let text = |files: &[(&str, &str)], path: &str| files.iter().find(|(at, _)| *at == path).map(|(_, text)| (*text).to_owned());
     let paths: BTreeSet<&str> = old.iter().chain(new).map(|(path, _)| *path).collect();
@@ -540,14 +609,16 @@ pub fn cargo_manifests(
     }
     for (path, table) in is.manifests.iter().filter(|(path, _)| is.used.contains(**path)) {
         let mut misfits = is.misfits(path, table, &mut steps)?;
-        if let Some((from, before)) = was.before(path, is.package(table).map(|(name, _)| name)) {
+        if let Some((from, before)) = was.before(path, is.package(path, table).map(|(name, _)| name)) {
             let before = was.misfits(from, before, &mut steps)?;
             misfits.retain(|misfit| !before.contains(misfit));
             if is.is_root(path) {
-                let gone = was.patches().into_iter().filter(|patch| was.patched(patch) && is.patched(patch));
-                let kept: Vec<Need> = is.patches();
-                let gone = gone.filter(|patch| !kept.iter().any(|kept| (kept.name, kept.from) == (patch.name, patch.from)));
+                let (then, now) = (was.patches(), is.patches());
+                let within = |patch: &Need, list: &[Need]| list.iter().any(|other| (other.name, other.from) == (patch.name, patch.from));
+                let gone = then.iter().filter(|patch| !within(patch, &now) && is.leftover(patch));
                 misfits.extend(gone.map(|patch| format!("[patch] no longer has {}", patch.shown())));
+                let new = now.iter().filter(|patch| !within(patch, &then) && is.passed_over(patch, &was));
+                misfits.extend(new.map(|patch| format!("[patch] has {}", patch.shown())));
                 if was.root().and_then(|root| root.get("replace")) != table.get("replace") {
                     misfits.insert("[replace] changed".into());
                 }
