@@ -1044,3 +1044,41 @@ fn a_replacement_farther_away_is_reported_once_the_nearer_one_is_gone() {
     let found = in_b("nearer-gone", more, |root| std::fs::remove_dir_all(root.join("b/.cargo")).unwrap());
     assert_eq!(found, reported(".cargo/config.toml"));
 }
+
+#[test]
+fn a_manifest_that_the_lockfile_no_longer_fits_is_never_passed_in_silence() {
+    let toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n";
+    let policy = "[bans]\ndeny = [\"itoa\"]\n";
+    let start = |name: &str| {
+        configured(name, |root| {
+            put(root, "Cargo.toml", toml);
+            put(root, "deny.toml", policy);
+        })
+    };
+    let line = "! can't tell: the lockfile doesn't fit Cargo.toml, so cargo would change it: app needs itoa 1\n";
+    let root = start("unfit");
+    let runs = configured_after(&root, None, |root| put(root, "Cargo.toml", &format!("{toml}itoa = \"1\"\n")));
+    assert_eq!(runs, [(Some(2), line.into()), (Some(2), line.into())]);
+    let fits = |root: &Path| put(root, "Cargo.toml", &format!("{toml}[lints.rust]\nunsafe_code = \"forbid\"\n"));
+    assert_eq!(configured_after(&start("still-fits"), None, fits), [(Some(0), String::new()), (Some(0), String::new())]);
+
+    // A member takes a dependency from the workspace: only the root's manifest changes, and not the member's.
+    let root = configured("unfit-shared", |root| {
+        put(root, "deny.toml", policy);
+        put(root, "Cargo.toml", "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\na = \"1\"\n");
+        put(root, "app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\na.workspace = true\n");
+    });
+    let line = "! can't tell: the lockfile doesn't fit app/Cargo.toml, so cargo would change it: app needs a 2\n";
+    let edit = "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\na = \"2\"\n";
+    assert_eq!(configured_after(&root, None, |root| put(root, "Cargo.toml", edit)), [(Some(2), line.into()), (Some(2), line.into())]);
+
+    let root = start("unfit-link");
+    let runs = configured_after(&root, None, |root| {
+        put(root, "b/real", "");
+        link(root, "real", "b/Cargo.toml");
+    });
+    for (code, out) in runs {
+        assert_eq!(code, Some(2));
+        assert!(out.contains("b/Cargo.toml is a link to real"), "{out}");
+    }
+}

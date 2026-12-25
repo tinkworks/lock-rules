@@ -115,7 +115,8 @@ judged both, and what it finds only after the commit is new. This covers the mai
   as `reedline 0.53.0 -> 0.53.0`. Now both sources are shown, with their commits
   ([#80](https://github.com/tinkworks/lock-rules/issues/80)).
 - An ambiguous dependency hid a changed checksum ([#84](https://github.com/tinkworks/lock-rules/issues/84)).
-- `--deny-toml` passes a commit whose lockfile no longer fits its manifests ([#92](https://github.com/tinkworks/lock-rules/issues/92)).
+- `--deny-toml` passed a commit whose lockfile no longer fits its manifests. Since this trial that is a `can't tell`
+  ([#92](https://github.com/tinkworks/lock-rules/issues/92)).
 - No other answer was wrong, nothing crashed and no run was slow: the slowest took 144 ms.
 
 ## Run it again

@@ -132,8 +132,14 @@ pub(super) fn shown(text: &str) -> String {
     short.replace("##[", "## [")
 }
 
-/// Whether the text nests deeper than any configuration does. The lexer is the one `toml` uses, and doesn't recurse.
+/// Whether the text nests deeper than any configuration does.
 pub(super) fn too_deep(text: &str) -> bool {
+    nests_deeper(text, PARTS, DEEP)
+}
+
+/// Whether a dotted key has more parts, or brackets are deeper inside each other. The lexer is the one `toml` uses, and
+/// doesn't recurse.
+pub(super) fn nests_deeper(text: &str, parts: usize, deep: usize) -> bool {
     let (mut dots, mut open) = (0_usize, Vec::new());
     toml_parser::Source::new(text).lex().any(|token| {
         let kind = token.kind();
@@ -153,7 +159,7 @@ pub(super) fn too_deep(text: &str) -> bool {
         } else if pair.is_some() && open.last().copied() == pair {
             open.pop();
         }
-        dots >= PARTS || open.len() > DEEP
+        dots >= parts || open.len() > deep
     })
 }
 

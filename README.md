@@ -71,6 +71,7 @@ lock-rules: 1 change(s), 1 problem(s)
 | `[sources]` | `source-not-allowed`, `git-source-underspecified`, and `unmatched-source` and `unmatched-organization`, at their lint levels |
 | `graph.exclude`, `exclude-dev`, `exclude-unpublished` | What they leave out isn't reported. As in cargo-deny 0.22.2, `exclude = ["a"]` means `a` from crates.io and your own `a`, not one from git or another registry |
 | `bans.wildcards = "deny"` | `can't tell`, if the change may touch a manifest |
+| None: every changed `Cargo.toml` | `can't tell`, if the lockfile no longer fits it |
 | `[sources]`, for cargo's configuration | `source-not-allowed` for a source replacement, a registry or a `[patch]`; `can't tell` for what else may change where packages come from |
 
 Both files are compared with the base, so only what the change adds counts: a banned version, a skip that is now of no use,
@@ -111,6 +112,23 @@ nothing to where packages come from, as in `[build]`, `[alias]`, `[profile]`, `[
   that passes `--config`, a key it doesn't know, a file that isn't TOML and a configuration behind a symlink are a `can't tell`.
 
 These lines come with the lockfile's own, and with `--github` on that lockfile.
+
+A `Cargo.toml` that changes without its lockfile brings in crates that the lockfile doesn't show. cargo-deny lets cargo update
+the lockfile first, or fails with `--locked`. Here it is a `can't tell`, for the workspace whose root is in the lockfile's
+folder, if the change makes a manifest
+
+- ask for a dependency that its package's entry in the lockfile doesn't have, in that version and from that source, or no
+  longer ask for one that is there;
+- hold a package or a version of one that isn't locked, or a `[patch]` that isn't;
+- turn on a feature of a dependency whose own entry stays the same: the lockfile looks alike whether that needs no other crate
+  or nobody updated it.
+
+```console
+$ lock-rules --base origin/main --deny-toml deny.toml
+! can't tell: the lockfile doesn't fit Cargo.toml, so cargo would change it: app needs itoa 1
+lock-rules: left to cargo-deny: advisories, licenses
+lock-rules: 0 change(s), 0 problem(s), 1 it can't tell
+```
 
 What can't be told ends in `can't tell` and a reason, and the exit code is 2: run cargo-deny for the answer.
 
@@ -200,7 +218,8 @@ let report = compare(&old, &new, &["syn".to_owned()], &[Kind::Duplicate])?;
 configuration. Pass `None` if the base had none, and `Manifests::Same` only if it is proven that no
 `Cargo.toml`, `.cargo/config.toml` or `.cargo/config` differs between the two sides. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
 `left` names the checks that are never made here. `cargo_config(&old, &new, "crates/x", None, &deny)` judges a change to cargo's configuration
-files, given as their paths and texts on each side.
+files, given as their paths and texts on each side. `cargo_manifests(&old, &new, "crates/x", &old_lock, &new_lock)` finds
+where the lockfile no longer fits the manifests that changed, given in the same way.
 
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read
 files, run git, print or exit.
@@ -231,6 +250,9 @@ quote any part of the lockfile.
   repository, in `CARGO_*` variables or in `--config`, a `CARGO_HOME` in the repository unless `CARGO_HOME` names it where
   lock-rules runs, and, for the files on disk, a manifest in a folder marked as a cache (`CACHEDIR.TAG`), as cargo's `target`
   is. A `.cargo` folder, a `CARGO_HOME` and the current folder and those above it count whatever marks them.
+- Whether the lockfile fits is looked at only with `--deny-toml`, and only for manifests that changed: a lockfile that was edited
+  by hand beside the same manifests passes, and so does one that no longer fitted before the change. A manifest behind a symlink
+  that stays the same isn't looked at. A build with `--locked` in CI finds all of these.
 - Without `--deny-toml`, cargo's configuration isn't read: a source replacement leaves the lockfile as it was, and passes.
 - "Locked in 2 versions" doesn't always mean compiled twice: cargo also locks packages that nothing turns on.
   `cargo tree --workspace --all-features --target all -i num-bigint@0.4.8` prints nothing for one that is never built. With

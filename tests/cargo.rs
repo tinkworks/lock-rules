@@ -2,14 +2,14 @@
 //!
 //! The crates, two git branches and the workspaces are written here, so what each lockfile must say is known. cargo writes the
 //! lockfile, and what is made of it is compared with that. Then the lockfile is broken, and whatever cargo refuses must be
-//! refused here too. The generator is a few lines and not tear, as in `tests/cargo_deny.rs`.
+//! refused here too. Then the manifests are changed, and where cargo would change the lockfile, that must be said here. The generator is a few lines and not tear, as in `tests/cargo_deny.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use lock_rules::{Lock, compare, stale};
+use lock_rules::{Lock, cargo_manifests, compare, stale};
 
 const CASES: usize = 12;
 const NAMES: [&str; 5] = ["a", "b", "c", "d-e", "f_g"];
@@ -246,4 +246,142 @@ fn a_lockfile_reads_as_cargo_wrote_it_and_what_cargo_refuses_is_refused() {
         }
     }
     assert!(refused >= CASES && raw > 0, "too little was tried: {refused} refused, {raw} with a raw branch");
+}
+
+/// The manifests of a workspace, as paths and texts.
+type Files = BTreeMap<&'static str, String>;
+
+/// Whether cargo takes the lockfile as it is for these manifests, and what is said here about the change from `old`.
+fn fits(world: &World, at: &Path, old: &Files, new: &Files, lock: &str) -> (bool, Vec<String>, String) {
+    let _ = std::fs::remove_dir_all(at);
+    for (path, text) in new {
+        write(&at.join(path), text);
+        write(&at.join(path).with_file_name("src/lib.rs"), "");
+    }
+    write(&at.join("Cargo.lock"), lock);
+    // Nothing here is on the network, and cargo has to look at the repository again for another branch.
+    let out = cargo(&["metadata", "--locked", "--format-version", "1"], at, &world.root);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success() || said.contains("--locked"), "refused for another reason: {said}\n{new:?}");
+    let [old, new] = [old, new].map(|files| files.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>());
+    let lock = Lock::parse(lock).unwrap();
+    (out.status.success(), cargo_manifests(&old, &new, "", &lock, &lock).unwrap().unsure, said)
+}
+
+/// The lockfile that cargo writes for these manifests.
+fn locked(world: &World, at: &Path, files: &Files) -> String {
+    let _ = std::fs::remove_dir_all(at);
+    for (path, text) in files {
+        write(&at.join(path), text);
+        write(&at.join(path).with_file_name("src/lib.rs"), "");
+    }
+    let out = cargo(&["generate-lockfile"], at, &world.root);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::read_to_string(at.join("Cargo.lock")).unwrap()
+}
+
+#[test]
+fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
+    let mut random = Random(92);
+    let world = World::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-fits"), &mut random);
+    let at = world.root.join("ws");
+    let git = format!("git = 'file://{}'", world.root.join("repo").display());
+    let app = "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+               [workspace]\nmembers = ['crates/*', 'one']\nexclude = ['crates/out', 'out']\n\
+               [workspace.package]\nversion = '0.3.0'\n\
+               [workspace.dependencies]\nb = '1'\nshared = { package = 'c', version = '3' }\n\
+               [dependencies]\na = '1'\nb.workspace = true\none = { path = 'one' }\nout = { path = 'out' }\n\
+               [dev-dependencies]\nd-e = '0.1'\n";
+    let one = format!(
+        "[package]\nname = 'one'\nversion.workspace = true\nedition = '2021'\n[dependencies]\nshared.workspace = true\n\
+         g = {{ package = 'a', {git}, branch = 'we#ird+(a)' }}\n[target.'cfg(windows)'.dependencies]\nf_g = '=1.0.0'\n"
+    );
+    let two = "[package]\nname = 'two'\nversion = '0.1.0'\nedition = '2021'\n[dev-dependencies]\napp = { path = '../..' }\n";
+    let out = "[package]\nname = 'out'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\na = '1'\n[dev-dependencies]\nb = '0.1'\n";
+    let base: Files =
+        [("Cargo.toml", app.into()), ("one/Cargo.toml", one), ("crates/two/Cargo.toml", two.into()), ("out/Cargo.toml", out.into())].into();
+    let lock = locked(&world, &at, &base);
+    let (taken, unsure, said) = fits(&world, &at, &base, &base, &lock);
+    assert!(taken && unsure.is_empty(), "{said}{unsure:?}");
+
+    // The file, a text in it, what replaces it, and whether the lockfile still fits.
+    let git_main = format!("{git}, branch = 'main'");
+    let edits: &[(&str, &str, &str, bool)] = &[
+        ("Cargo.toml", "a = '1'", "a = '>=0.5, <2'", true),
+        ("Cargo.toml", "a = '1'", "a = '2.0.0-rc.1'", false),
+        ("Cargo.toml", "a = '1'", "a = '1'\nc = '1'", false),
+        ("Cargo.toml", "a = '1'\n", "", false),
+        ("Cargo.toml", "a = '1'", "z = { package = 'a', version = '1', optional = true }", true),
+        ("Cargo.toml", "a = '1'", &format!("a = {{ {git} }}"), false),
+        ("Cargo.toml", "b = '1'", "b = '3'", false),
+        ("Cargo.toml", "b = '1'", "b = '1.0'\nd-e = '3'", true),
+        ("Cargo.toml", "package = 'c', version = '3'", "package = 'b', version = '1'", false),
+        ("Cargo.toml", "version = '0.3.0'", "version = '0.4.0'", false),
+        ("Cargo.toml", "version = '0.1.0'", "version = '0.2.0'", false),
+        ("Cargo.toml", "d-e = '0.1'", "d-e = '3'", false),
+        ("Cargo.toml", "d-e = '0.1'", "d-e = '0.1'\n[build-dependencies]\nb = '1'", true),
+        ("Cargo.toml", "d-e = '0.1'", "d-e = '0.1'\n[target.'cfg(unix)'.build-dependencies]\nb = '3'", false),
+        ("Cargo.toml", "d-e = '0.1'", &format!("d-e = '0.1'\n[patch.crates-io]\na = {{ {git_main} }}"), false),
+        ("one/Cargo.toml", "we#ird+(a)", "main", false),
+        ("one/Cargo.toml", "f_g = '=1.0.0'", "f_g = '1'", true),
+        ("one/Cargo.toml", "f_g = '=1.0.0'", "f_g = '3'", false),
+        ("one/Cargo.toml", "shared.workspace = true", "c = '3'", true),
+        ("one/Cargo.toml", "version.workspace = true", "version = '0.3.0'", true),
+        ("crates/two/Cargo.toml", "'../..' }", "'../..' }\ntwo = { path = '.' }", false),
+        ("crates/two/Cargo.toml", "name = 'two'", "name = 'three'", false),
+        // Outside the workspace, only cargo there needs what is for development.
+        ("out/Cargo.toml", "b = '0.1'", "b = '3'", true),
+        ("out/Cargo.toml", "a = '1'", "a = '3'", false),
+    ];
+    for (path, from, to, ok) in edits {
+        let mut new = base.clone();
+        let text = new.get_mut(path).unwrap();
+        assert!(text.contains(from), "{path}: {from}");
+        *text = text.replacen(from, to, 1);
+        let (taken, unsure, said) = fits(&world, &at, &base, &new, &lock);
+        assert_eq!(taken, *ok, "{path}: {from} -> {to}: {said}");
+        assert_eq!(unsure.is_empty(), *ok, "{path}: {from} -> {to}: {unsure:?}");
+    }
+
+    // A new member, two that aren't one, and a member that is gone.
+    let plain = |name: &str| format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n");
+    for (path, ok) in [("crates/new/Cargo.toml", false), ("crates/out/Cargo.toml", true), ("tests/new/Cargo.toml", true)] {
+        let mut new = base.clone();
+        new.insert(path, plain("new"));
+        let (taken, unsure, said) = fits(&world, &at, &base, &new, &lock);
+        assert_eq!((taken, unsure.is_empty()), (ok, ok), "{path}: {said}{unsure:?}");
+    }
+    let mut more = base.clone();
+    more.insert("crates/new/Cargo.toml", plain("new"));
+    let with = locked(&world, &at, &more);
+    let (taken, unsure, said) = fits(&world, &at, &more, &base, &with);
+    assert!(taken && unsure.is_empty(), "{said}{unsure:?}");
+
+    // With a patch, a crate is locked from where it says. Taking the patch away changes that.
+    let mut patched = base.clone();
+    *patched.get_mut("Cargo.toml").unwrap() += &format!("[patch.crates-io]\na = {{ {git_main} }}\n");
+    let with = locked(&world, &at, &patched);
+    let (taken, unsure, said) = fits(&world, &at, &base, &patched, &with);
+    assert!(taken && unsure.is_empty(), "{said}{unsure:?}\n{with}");
+    let (taken, unsure, said) = fits(&world, &at, &patched, &base, &with);
+    assert!(!taken && !unsure.is_empty(), "{said}{unsure:?}");
+
+    // Any dependencies before, and any after.
+    let (mut same, mut other) = (0, 0);
+    for case in 0..CASES * 2 {
+        let before: BTreeSet<usize> = (0..=random.below(4)).map(|_| random.below(world.crates.len())).collect();
+        let mut after = before.clone();
+        match random.below(4) {
+            0 => drop(after.pop_first()),
+            1 => drop(after.insert(random.below(world.crates.len()))),
+            _ => {}
+        }
+        let files = |needs: &BTreeSet<usize>, more: &str| Files::from([("Cargo.toml", world.manifest("app", "0.1.0", needs, more))]);
+        let (old, new) = (files(&before, ""), files(&after, "description = 'x'"));
+        let lock = locked(&world, &at, &old);
+        let (taken, unsure, said) = fits(&world, &at, &old, &new, &lock);
+        assert_eq!(taken, unsure.is_empty(), "case {case}: {said}{unsure:?}\n{old:?}\n{new:?}\n{lock}");
+        *(if taken { &mut same } else { &mut other }) += 1;
+    }
+    assert!(same > 3 && other > 3, "too little was tried: {same} fit and {other} don't");
 }
