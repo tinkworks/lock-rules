@@ -432,25 +432,30 @@ impl<'a> Side<'a> {
 
     /// Whether the lockfile has a crate as this entry says though no `[patch]` does any more: a published crate can't need a
     /// local one or one from git by itself, and one from git can't need a local one. Manifests say what our own crates need.
-    fn leftover(&self, patch: &Need) -> bool {
+    ///
+    /// One from git can name another repository itself, so it is a trace only while the versions of the crate stayed the same.
+    fn leftover(&self, patch: &Need, was: &Self) -> bool {
         let is = |name: &str, source: Option<&str>| name == patch.name && patch.from.fits(source);
-        let odd = |source: &str| patch.from == From::Path || !source.starts_with("git+") || !patch.from.fits(Some(source));
+        let same = self.versions(patch.name) == was.versions(patch.name);
+        let odd = |source: &str| patch.from == From::Path || !source.starts_with("git+") || same && !patch.from.fits(Some(source));
         let above = self.lock.packages.iter().zip(&self.below).filter(|(p, _)| p.source.as_deref().is_some_and(odd));
         let held = above.flat_map(|(_, below)| below).map(|&j| &self.lock.packages[j]).any(|p| is(&p.name, p.source.as_deref()));
         held || self.lock.unused.iter().any(|p| is(&p.name, p.source.as_deref()))
     }
 
+    /// The locked versions of a crate, each with its source.
+    fn versions(&self, name: &str) -> BTreeSet<(&Version, Option<&str>)> {
+        let packages = self.lock.packages.iter().zip(&self.lock.versions).filter(|(p, _)| p.name == name);
+        packages.map(|(p, version)| (version, p.source.as_deref())).collect()
+    }
+
     /// Whether a published version is locked that this new entry should have replaced, since they are compatible.
     fn passed_over(&self, patch: &Need, was: &Self) -> bool {
-        let versions = |side: &Self| {
-            let of = |(p, version): (&crate::diff::Package, &Version)| (p.name == patch.name).then(|| (version.clone(), p.source.clone()));
-            side.lock.packages.iter().zip(&side.lock.versions).filter_map(of).collect::<BTreeSet<_>>()
-        };
-        let locked = versions(self);
-        let (there, others): (Vec<_>, Vec<_>) = locked.iter().partition(|(_, source)| patch.from.fits(source.as_deref()));
+        let locked = self.versions(patch.name);
+        let (there, others): (Vec<_>, Vec<_>) = locked.iter().partition(|(_, source)| patch.from.fits(*source));
         let takes = |other: &Version| VersionReq::parse(&other.to_string()).is_ok_and(|req| there.iter().any(|(is, _)| req.matches(is)));
         let published = |source: Option<&str>| source.is_some_and(|source| !source.starts_with("git+"));
-        locked == versions(was) && others.iter().any(|(other, source)| published(source.as_deref()) && takes(other))
+        locked == was.versions(patch.name) && others.iter().any(|(other, source)| published(*source) && takes(other))
     }
 
     /// Where a manifest and the lockfile don't fit together.
@@ -570,16 +575,16 @@ fn unseen(path: &str, after: &Table, was: &Side, is: &Side) -> Vec<String> {
         found.push(shown(&format!("other features or optional dependencies in {name}")));
     }
     for need in now {
-        // The one of the same name in the manifest, or else one that is locked as the same crate.
-        let named = old.iter().filter(|other| other.name == need.name);
+        // One key can be in several tables with a version each. So it is the one with the same key and version, or else one that
+        // is locked as the same crate, first by the same key, or else any with that key.
         let entries = is.entries(name, &need);
         let same = |other: &&Need| (other.key, other.name) == (need.key, need.name);
         let locked = |other: &Need| !was.entries(name, other).is_disjoint(&entries);
-        let had: Vec<&Need> = if old.iter().any(|other| same(&other)) {
-            old.iter().filter(same).collect()
-        } else {
-            named.filter(|other| locked(other)).collect()
-        };
+        let keyed: Vec<&Need> = old.iter().filter(same).collect();
+        let exact: Vec<&Need> = keyed.iter().copied().filter(|other| other.version == need.version).collect();
+        let alike: Vec<&Need> = keyed.iter().copied().filter(|other| locked(other)).collect();
+        let named: Vec<&Need> = old.iter().filter(|other| other.name == need.name && locked(other)).collect();
+        let had = [exact, alike, named, keyed].into_iter().find(|had| !had.is_empty()).unwrap_or_default();
         if had.is_empty() || entries.is_empty() || entries != was.entries(name, &need) {
             continue;
         }
@@ -637,8 +642,8 @@ pub fn needs_every_manifest(old: &[(&str, &str)], new: &[(&str, &str)], folder: 
 /// has and the manifest doesn't, a package or a version of one that isn't locked, a `[patch]` that isn't, a feature that is
 /// turned on for a crate whose entry stayed the same, other features of a path crate that isn't a member, and a manifest that
 /// can't be read. What was so before isn't reported, nor is a manifest that is gone: cargo takes a lockfile that still has its
-/// package. Only the manifests count that cargo reads for this workspace: its members, and the crates that a path or a
-/// `[patch]` leads to.
+/// package, or refuses it only to take away what nothing else needs. Only the manifests count that cargo reads for this
+/// workspace: its members, and the crates that a path or a `[patch]` leads to.
 ///
 /// Fails if an entry in a package's `dependencies` matches no package, or several, in either lockfile, or if the answer would hold
 /// more than 4 MB of text.
@@ -667,7 +672,7 @@ pub fn cargo_manifests(
             if is.is_root(path) {
                 let (then, now) = (was.patches(), is.patches());
                 let within = |patch: &Need, list: &[Need]| list.iter().any(|other| (other.name, other.from) == (patch.name, patch.from));
-                let gone = then.iter().filter(|patch| !within(patch, &now) && is.leftover(patch));
+                let gone = then.iter().filter(|patch| !within(patch, &now) && is.leftover(patch, &was));
                 misfits.extend(gone.map(|patch| format!("[patch] no longer has {}", patch.shown())));
                 let new = now.iter().filter(|patch| !within(patch, &then) && is.passed_over(patch, &was));
                 misfits.extend(new.map(|patch| format!("[patch] has {}", patch.shown())));

@@ -377,6 +377,11 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
     let with = locked(&world, &at, &more);
     let (taken, unsure, said) = fits(&world, &at, &more, &base, &with);
     assert!(taken && unsure.is_empty(), "{said}{unsure:?}");
+    // A known limit: with a published crate that only this member needed, cargo does refuse it, but it would only take that away.
+    *more.get_mut("crates/new/Cargo.toml").unwrap() += "[dependencies]\nc = '1'\n";
+    let with = locked(&world, &at, &more);
+    let (taken, unsure, said) = fits(&world, &at, &more, &base, &with);
+    assert!(!taken && unsure.is_empty(), "{said}{unsure:?}");
 
     // With a patch, a crate is locked from where it says. Taking the patch away changes that.
     let mut patched = base.clone();
@@ -460,12 +465,11 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
         assert!(!taken && !unsure.is_empty(), "{said}{unsure:?}\n{lock}");
     }
 
-    // Two versions of one crate, each with its own features.
-    let two = |more: &str| {
-        let needs = format!("z1 = {{ package = 'a', version = '1'{more} }}\nz3 = {{ package = 'a', version = '3', features = ['x'] }}");
+    // Two versions of one crate, each with its own features, under two keys or under one in two tables.
+    let two = |needs: &str| {
         let mut files = base.clone();
         let root = files.get_mut("Cargo.toml").unwrap();
-        *root = root.replace("a = '1'\n", &format!("{needs}\n"));
+        *root = root.replace("a = '1'\n", "").replace("[dev-dependencies]\nd-e = '0.1'\n", needs);
         *root += "[patch.crates-io]\nv1 = { package = 'a', path = 'vendor/a1' }\nv3 = { package = 'a', path = 'vendor/a3' }\n";
         for (path, version) in [("vendor/a1/Cargo.toml", "1.0.0"), ("vendor/a3/Cargo.toml", "3.0.0")] {
             let optional = "nothing = { path = '../nothing', optional = true }";
@@ -475,10 +479,24 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
         files.insert("vendor/nothing/Cargo.toml", plain("nothing"));
         files
     };
-    let (old, new) = (two(""), two(", features = ['x']"));
-    let with = locked(&world, &at, &old);
-    let (taken, unsure, said) = fits(&world, &at, &old, &new, &with);
-    assert!(!taken && !unsure.is_empty(), "{said}{unsure:?}");
+    let (z1, z3) = ("z1 = { package = 'a', version = '1' }\n", "z3 = { package = 'a', version = '3', features = ['x'] }\n");
+    let (a1, a3) = ("a = { version = '1' }\n", "a = { version = '3', features = ['x'] }\n");
+    let on = |need: &str| need.replace(" }", ", features = ['x'] }");
+    let (dev, windows, unix) = ("[dev-dependencies]\n", "[target.'cfg(windows)'.dependencies]\n", "[target.'cfg(unix)'.dependencies]\n");
+    for (what, old, new, ok) in [
+        ("two keys", format!("{z1}{z3}"), on(z1) + z3, false),
+        ("one key", format!("{a1}{dev}{a3}"), on(a1) + dev + a3, false),
+        ("one key, and another requirement", format!("{a1}{dev}{a3}"), on(a1).replace("'1'", "'1.0'") + dev + a3, false),
+        ("one key, and only another requirement", format!("{a1}{dev}{a3}"), a1.replace("'1'", "'1.0'") + dev + a3, true),
+        ("one key by platform", format!("{windows}{a1}{unix}{a3}"), windows.to_owned() + &on(a1) + unix + a3, false),
+        ("one key, the other way round", format!("{a1}{dev}{a3}"), format!("{a3}{dev}{a1}"), true),
+        ("two keys that become one", format!("{z1}{dev}{a3}"), on(a1) + dev + a3, false),
+    ] {
+        let (old, new) = (two(&old), two(&new));
+        let with = locked(&world, &at, &old);
+        let (taken, unsure, said) = fits(&world, &at, &old, &new, &with);
+        assert_eq!((taken, unsure.is_empty()), (ok, ok), "{what}: {said}{unsure:?}\n{with}");
+    }
 
     // Any dependencies before, and any after.
     let (mut same, mut other) = (0, 0);
@@ -498,6 +516,42 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
         *(if taken { &mut same } else { &mut other }) += 1;
     }
     assert!(same > 3 && other > 3, "too little was tried: {same} fit and {other} don't");
+}
+
+#[test]
+fn a_crate_from_git_that_names_another_repository_is_no_trace_of_a_patch() {
+    let mut random = Random(92);
+    let world = World::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-git"), &mut random);
+    let at = world.root.join("ws");
+    let from = |repo: &str| format!("git = 'file://{}', branch = 'main'", world.root.join(repo).display());
+    // One names the repository of `a` itself, and the other takes `a` from there only with the patch.
+    let other = world.root.join("other");
+    for (name, need) in [("names", from("repo")), ("asks", "version = '=1.0.0'".into())] {
+        let text = format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\na = {{ {need} }}\n");
+        write(&other.join(name).join("Cargo.toml"), &text);
+        write(&other.join(name).join("src/lib.rs"), "");
+    }
+    git(&["init", "-q", "-b", "main"], &other);
+    git(&["add", "-A"], &other);
+    git(&["commit", "-qm", "one"], &other);
+    let published = world.crates.iter().find(|c| c.name != "a" && c.needs.contains(&1)).unwrap();
+    let published = format!("{} = '={}'\n", published.name, published.version.split('+').next().unwrap());
+    let (names, asks) = (format!("names = {{ {} }}\n", from("other")), format!("asks = {{ {} }}\n", from("other")));
+    let files = |needs: &str, patch: &str| {
+        Files::from([(
+            "Cargo.toml",
+            format!("[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\n{needs}{patch}"),
+        )])
+    };
+    let patch = format!("[patch.crates-io]\na = {{ {} }}\n", from("repo"));
+    for (what, needs) in [("published", published.clone() + &names), ("from git", asks.clone() + &names), ("from git alone", asks)] {
+        let (old, new) = (files(&needs, &patch), files(&needs, ""));
+        let (lock, updated) = (locked(&world, &at, &old), locked(&world, &at, &new));
+        for (now, ok) in [(&updated, true), (&lock, false)] {
+            let (taken, unsure, said) = fits_in(&world, &at, "", &old, &new, [&lock, now]);
+            assert_eq!((taken, unsure.is_empty()), (ok, ok), "{what}: {said}{unsure:?}\n{now}");
+        }
+    }
 }
 
 #[test]

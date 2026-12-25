@@ -259,7 +259,8 @@ quote any part of the lockfile.
 - Whether the lockfile fits is looked at only with `--deny-toml`, and only for what changed in the manifests and in a `[patch]` of
   cargo's configuration: a lockfile that was edited by hand beside the same manifests passes, and so does one that no longer
   fitted before the change. A manifest behind a symlink that stays the same isn't looked at, nor is a `[patch]` in a `.cargo`
-  folder below the lockfile's. A build with `--locked` in CI finds these, if it runs where that configuration counts.
+  folder below the lockfile's. Nor is it reported when a removed member leaves crates in the lockfile that nothing else needs:
+  an update would only take them away. A build with `--locked` in CI finds these, if it runs where that configuration counts.
 - Without `--deny-toml`, cargo's configuration isn't read: a source replacement leaves the lockfile as it was, and passes.
 - "Locked in 2 versions" doesn't always mean compiled twice: cargo also locks packages that nothing turns on.
   `cargo tree --workspace --all-features --target all -i num-bigint@0.4.8` prints nothing for one that is never built. With
