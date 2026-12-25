@@ -270,7 +270,7 @@ fn fits_in(world: &World, at: &Path, folder: &str, old: &Files, new: &Files, loc
     assert!(out.status.success() || said.contains("--locked"), "refused for another reason: {said}\n{new:?}");
     let [old, new] = [old, new].map(|files| files.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>());
     let [was, is] = locks.map(|lock| Lock::parse(lock).unwrap());
-    (out.status.success(), cargo_manifests(&old, &new, folder, &was, &is).unwrap().unsure, said)
+    (out.status.success(), cargo_manifests(&old, &new, folder, None, &was, &is).unwrap().unsure, said)
 }
 
 /// The lockfile that cargo writes for these manifests.
@@ -528,5 +528,76 @@ fn a_crate_of_another_workspace_takes_its_dependencies_from_there() {
     ] {
         let (taken, unsure, said) = fits_in(&world, &at, "fuzz", &base, new, [&lock, lock_now]);
         assert_eq!((taken, unsure.is_empty()), (ok, ok), "{what}: {said}{unsure:?}\n{lock_now}");
+    }
+}
+
+#[test]
+fn a_patch_in_the_configuration_counts_as_one_in_the_manifest() {
+    let mut random = Random(95);
+    let world = World::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-configured"), &mut random);
+    let at = world.root.join("ws");
+    let package = |name: &str, version: &str| format!("[package]\nname = '{name}'\nversion = '{version}'\nedition = '2021'\n");
+    let vendored = |version: &str, more: &str| {
+        let optional = "nothing = { path = '../nothing', optional = true }";
+        package("b", version) + &format!("[dependencies]\n{optional}\n[features]\nx = ['nothing']\n{more}")
+    };
+    let patch = |to: &str| format!("[patch.crates-io]\nb = {{ path = '{to}' }}\n");
+    // The workspace is in a folder, so that a configuration above it counts too.
+    let files = |b: &str, configs: &[(&'static str, String)]| {
+        let root = package("app", "0.1.0") + &format!("[workspace]\nmembers = ['one']\n[dependencies]\nb = '{b}'\n");
+        let mut files = Files::from([
+            ("sub/Cargo.toml", root),
+            ("sub/one/Cargo.toml", package("one", "0.1.0")),
+            ("vendor/one/Cargo.toml", vendored("1.0.0", "")),
+            ("vendor/two/Cargo.toml", vendored("1.0.1", "")),
+            ("vendor/nothing/Cargo.toml", package("nothing", "0.1.0")),
+        ]);
+        files.extend(configs.iter().cloned());
+        files
+    };
+    let edited = |files: &Files, path: &'static str, more: &str| {
+        let mut files = files.clone();
+        *files.get_mut(path).unwrap() += more;
+        files
+    };
+    let (top, beside) = (".cargo/config.toml", "sub/.cargo/config.toml");
+    let plain = files("1", &[]);
+    let one = files("1", &[(top, patch("vendor/one"))]);
+    let two = files("1", &[(top, patch("vendor/two"))]);
+    let nearer = files("1", &[(top, patch("vendor/two")), (beside, patch("../vendor/one"))]);
+    let mut both = one.clone();
+    *both.get_mut("sub/Cargo.toml").unwrap() += &patch("../vendor/two");
+    let mut written = plain.clone();
+    *written.get_mut("sub/Cargo.toml").unwrap() += &patch("../vendor/one");
+    let member = edited(&one, "sub/one/Cargo.toml", "[dependencies]\nb = '1'\n");
+    // A patch that nothing uses is in the lockfile too.
+    let unused = files("3", &[(top, patch("vendor/one"))]);
+
+    // What it was, what it is, whether the lockfile was updated with it, and whether it fits.
+    for (what, old, new, updated, ok) in [
+        ("the same", &one, &one, false, true),
+        ("another requirement", &one, &files("1.0.0", &[(top, patch("vendor/one"))]), false, true),
+        ("one that it isn't", &one, &files("3", &[(top, patch("vendor/one"))]), false, false),
+        ("a member that asks for it", &one, &member, true, true),
+        ("a member that asks for it alone", &one, &member, false, false),
+        ("a feature", &one, &edited(&one, "vendor/one/Cargo.toml", "default = ['x']\n"), false, false),
+        ("another setting", &one, &edited(&one, top, "[term]\nquiet = false\n"), false, true),
+        ("a new patch", &plain, &one, false, false),
+        ("a new patch, and the lockfile with it", &plain, &one, true, true),
+        ("no patch", &one, &plain, false, false),
+        ("no patch, and the lockfile with it", &one, &plain, true, true),
+        ("another version", &one, &two, false, false),
+        ("the nearer one", &one, &nearer, false, true),
+        ("the farther one", &nearer, &two, false, false),
+        ("one in the manifest that doesn't count", &one, &both, false, true),
+        ("one in the manifest that now counts", &both, &edited(&plain, "sub/Cargo.toml", &patch("../vendor/two")), false, false),
+        ("from the manifest", &written, &one, false, true),
+        ("unused", &plain, &unused, true, true),
+        ("unused before", &unused, &files("=3.0.0", &[(top, patch("vendor/one"))]), false, true),
+    ] {
+        let lock = locked_in(&world, &at, "sub", old);
+        let now = if updated { locked_in(&world, &at, "sub", new) } else { lock.clone() };
+        let (taken, unsure, said) = fits_in(&world, &at, "sub", old, new, [&lock, &now]);
+        assert_eq!((taken, unsure.is_empty()), (ok, ok), "{what}: {said}{unsure:?}\n{now}");
     }
 }

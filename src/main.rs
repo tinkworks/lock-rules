@@ -253,8 +253,8 @@ fn fitting(changed: &Result<manifests::Changed, String>, prefix: &str, lock: &Pa
         // Without a folder in the repository, `configured` says that it can't tell.
         Ok(changed) => {
             if let Some(folder) = workspace(prefix, lock).filter(|_| !(changed.old.is_empty() && changed.new.is_empty())) {
-                found = cargo_manifests(&manifests::borrowed(&changed.old), &manifests::borrowed(&changed.new), &folder, old, new)
-                    .context("the manifests")?;
+                let (was, is) = (manifests::borrowed(&changed.old), manifests::borrowed(&changed.new));
+                found = cargo_manifests(&was, &is, &folder, changed.home.as_deref(), old, new).context("the manifests")?;
             }
             found.unsure.extend(changed.unread.iter().map(|line| harmless(line)));
         }

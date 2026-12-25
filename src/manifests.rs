@@ -20,7 +20,7 @@
 //!
 //! The same lists give the texts of cargo's configuration on both sides, for [`lock_rules::cargo_config`]: every
 //! `.cargo/config.toml` and `.cargo/config`, and the `config.toml` and `config` of a `CARGO_HOME` inside the repository. And they
-//! give the texts of each `Cargo.toml` that differs, for [`lock_rules::cargo_manifests`].
+//! give the texts of each `Cargo.toml` that differs, for [`lock_rules::cargo_manifests`], with those of the configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -78,13 +78,15 @@ pub(crate) struct Configs {
 }
 
 /// The `Cargo.toml` files that differ, and those beside the lockfiles, as paths and texts, or all of them if the others matter
-/// too ([`needs_every_manifest`]).
+/// too ([`needs_every_manifest`]), with cargo's configuration. Empty if none of all these differs.
 #[derive(Default)]
 pub(crate) struct Changed {
     pub(crate) old: Vec<(String, String)>,
     pub(crate) new: Vec<(String, String)>,
     /// What can't be judged, as lines that say why.
     pub(crate) unread: Vec<String>,
+    /// The folder of a `CARGO_HOME` inside the repository.
+    pub(crate) home: Option<String>,
 }
 
 /// Whether the manifests are proven to be the same, or why that can't be proven, and on both sides cargo's configuration and
@@ -186,22 +188,22 @@ pub(crate) fn borrowed(files: &[(String, String)]) -> Vec<(&str, &str)> {
     files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
 }
 
-/// The manifests that differ, read on both sides, with those beside the lockfiles.
+/// The manifests that differ, read on both sides, with those beside the lockfiles and cargo's configuration, whose `[patch]`
+/// counts as the manifest's does.
 fn changed(old: &Side, new: &Side, folders: &[String]) -> anyhow::Result<Changed> {
     let differs = |path: &str| old.manifests.get(path) != new.manifests.get(path);
     let beside = |path: &str| folders.iter().any(|folder| path.rsplit_once('/').map_or("", |(at, _)| at) == folder);
-    let manifests = || old.manifests.keys().chain(new.manifests.keys()).filter(|path| is(path, "Cargo.toml"));
-    let mut found = Changed::default();
+    let config = |path: &str| new.names.config(path);
+    let mut found = Changed { home: new.names.home.clone(), ..Changed::default() };
     for (path, to) in new.links.iter().filter(|link| is(&link.0, "Cargo.toml") && !old.links.contains(link)) {
         found.unread.push(format!("can't tell: {path} is a link to {to}, and the manifest behind it isn't looked at here"));
     }
-    if manifests().any(|path| differs(path)) {
-        let wanted = |path: &str| is(path, "Cargo.toml") && (beside(path) || differs(path));
+    if old.manifests != new.manifests {
+        let wanted = |path: &str| config(path) || beside(path) || differs(path);
         (found.old, found.new) = (old.texts(wanted)?, new.texts(wanted)?);
-        let every = |folder: &String| needs_every_manifest(&borrowed(&found.old), &borrowed(&found.new), folder);
+        let every = |folder: &String| needs_every_manifest(&borrowed(&found.old), &borrowed(&found.new), folder, found.home.as_deref());
         if folders.iter().any(every) {
-            let all = |path: &str| is(path, "Cargo.toml");
-            (found.old, found.new) = (old.texts(all)?, new.texts(all)?);
+            (found.old, found.new) = (old.texts(|_| true)?, new.texts(|_| true)?);
         }
     }
     Ok(found)

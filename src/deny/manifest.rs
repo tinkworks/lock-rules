@@ -8,6 +8,9 @@
 //! Only what the change did counts: a manifest that didn't fit before in the same way isn't reported. That a feature is turned
 //! on doesn't show in the lockfile at all if cargo needed nothing more for it, so it is a "can't tell" too, unless the entry of
 //! the crate changed with it.
+//!
+//! A `[patch]` counts wherever cargo reads it for this workspace: in the manifest beside the lockfile, or in cargo's
+//! configuration.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use semver::{Version, VersionReq};
 use toml::{Table, Value};
 
+use super::cargo::{based, chain, is_config, read};
 use super::config::{LONGEST, nests_deeper, shown};
 use super::{CRATES_IO, Denied, STEPS, Steps};
 use crate::Error;
@@ -211,6 +215,35 @@ fn fits(pattern: &str, name: &str) -> bool {
     ends.contains(&name.len())
 }
 
+/// `[patch]` of cargo's configuration when it runs in `folder`: each setting from the nearest file that has it. A path starts at
+/// the folder of its file there, and at the repository's root here. A file that can't be read has none.
+fn patch_tables(configs: &[(&str, &str)], folder: &str, home: Option<&str>) -> Table {
+    let configs: Vec<(&str, Table)> = configs.iter().map(|(path, text)| (*path, read(text).unwrap_or_default())).collect();
+    let mut found = Table::new();
+    for (file, table) in chain(&configs, folder, home) {
+        let Some(mut patch) = table.get("patch").and_then(Value::as_table).cloned() else { continue };
+        let entries = patch.iter_mut().filter_map(|(_, table)| table.as_table_mut()).flat_map(|table| table.iter_mut());
+        for path in entries.filter_map(|(_, spec)| spec.get_mut("path")) {
+            if let Value::String(path) = path {
+                *path = based(file, path);
+            }
+        }
+        fill(&mut found, patch);
+    }
+    found
+}
+
+/// Adds the settings that a table doesn't have yet.
+fn fill(table: &mut Table, more: Table) {
+    for (key, value) in more {
+        match (table.get_mut(&key), value) {
+            (Some(Value::Table(there)), Value::Table(more)) => fill(there, more),
+            (Some(_), _) => {}
+            (None, value) => drop(table.insert(key, value)),
+        }
+    }
+}
+
 /// The manifests of one side that were given, and the lockfile there.
 struct Side<'a> {
     lock: &'a Lock,
@@ -219,6 +252,8 @@ struct Side<'a> {
     folder: &'a str,
     manifests: BTreeMap<&'a str, Table>,
     unread: Vec<(&'a str, String)>,
+    /// `[patch]` of cargo's configuration, with its paths from the repository's root.
+    configured: Table,
     /// The `members` and `exclude` of the workspace, from the repository's root.
     listed: Vec<Vec<String>>,
     left_out: Vec<Vec<String>>,
@@ -234,12 +269,14 @@ type Misfits = BTreeSet<String>;
 type Entry<'a> = (&'a str, Option<&'a str>, BTreeSet<(&'a str, &'a str)>);
 
 impl<'a> Side<'a> {
-    fn new(files: &[(&'a str, &str)], folder: &'a str, lock: &'a Lock) -> Result<Self, Error> {
+    fn new(files: &[(&'a str, &str)], folder: &'a str, home: Option<&str>, lock: &'a Lock) -> Result<Self, Error> {
         let below = lock.dependencies()?;
         let (manifests, unread) = (BTreeMap::new(), Vec::new());
         let (listed, left_out, members, used) = (Vec::new(), Vec::new(), BTreeSet::new(), BTreeSet::new());
-        let mut side = Self { lock, below, folder, manifests, unread, listed, left_out, members, used };
-        for (path, text) in files {
+        let (configs, files): (Vec<_>, Vec<_>) = files.iter().copied().partition(|(path, _)| is_config(path));
+        let configured = patch_tables(&configs, folder, home);
+        let mut side = Self { lock, below, folder, manifests, unread, configured, listed, left_out, members, used };
+        for &(path, text) in &files {
             let table = if text.len() > LONGEST {
                 Err(format!("it has {} bytes, more than {LONGEST}", text.len()))
             } else if nests_deeper(text, PARTS, DEEP) {
@@ -374,10 +411,17 @@ impl<'a> Side<'a> {
         found
     }
 
-    /// The `[patch]` entries of the workspace. A dependency of the same name can be locked as one says.
+    /// The `[patch]` entries of the workspace. A dependency of the same name can be locked as one says. For one source and key,
+    /// cargo takes the entry of its configuration and not the manifest's.
     fn patches(&self) -> Vec<Need<'_>> {
-        let sources = self.root().and_then(|root| root.get("patch")?.as_table()).into_iter().flat_map(Table::values);
-        sources.filter_map(Value::as_table).flatten().map(|(key, spec)| Need::of(key, spec, self.folder, None)).collect()
+        fn entries(patch: &Table) -> impl Iterator<Item = (&String, &String, &Value)> {
+            let tables = patch.iter().filter_map(|(source, table)| Some((source, table.as_table()?)));
+            tables.flat_map(|(source, table)| table.iter().map(move |(key, spec)| (source, key, spec)))
+        }
+        let configured = entries(&self.configured).map(|(_, key, spec)| Need::of(key, spec, "", None));
+        let written = self.root().and_then(|root| root.get("patch")?.as_table()).into_iter().flat_map(entries);
+        let written = written.filter(|(source, key, _)| self.configured.get(*source).and_then(|table| table.get(*key)).is_none());
+        configured.chain(written.map(|(_, key, spec)| Need::of(key, spec, self.folder, None))).collect()
     }
 
     /// Whether the lockfile holds what a `[patch]` entry names, used or not.
@@ -554,24 +598,27 @@ fn unseen(path: &str, after: &Table, was: &Side, is: &Side) -> Vec<String> {
 
 /// Whether [`cargo_manifests`] has to be given every `Cargo.toml` of the repository, and not only those that differ.
 ///
-/// `old` and `new` are the manifests that differ and the one in `folder`, on each side, as for that function. The others matter
-/// if that one differs, since they can take their dependencies from it, or if only they say which crates belong to the
-/// workspace: a manifest differs that `members` doesn't name, or one asks for other local crates or other features of them.
+/// `old` and `new` are the manifests that differ and the one in `folder`, with cargo's configuration files, on each side, as for
+/// that function. The others matter if that one or a `[patch]` of the configuration differs, since that can change what they
+/// take, or if only they say which crates belong to the workspace: a manifest differs that `members` doesn't name, or one asks
+/// for other local crates or other features of them.
 ///
 /// It is `true` if one of them can't be read.
-pub fn needs_every_manifest(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str) -> bool {
+pub fn needs_every_manifest(old: &[(&str, &str)], new: &[(&str, &str)], folder: &str, home: Option<&str>) -> bool {
     let none = Lock::empty();
-    let (Ok(was), Ok(is)) = (Side::new(old, folder, &none), Side::new(new, folder, &none)) else { return true };
+    let (Ok(was), Ok(is)) = (Side::new(old, folder, home, &none), Side::new(new, folder, home, &none)) else { return true };
     let local = |side: &Side, path: &str| -> BTreeSet<(Option<String>, Vec<String>)> {
         let needs = side.manifests.get_key_value(path).map_or_default(|(path, table)| side.asked(path, table, true));
         let local = needs.iter().filter(|need| need.path.is_some());
         local.map(|need| (need.leads(), need.features.iter().map(|&name| name.to_owned()).collect())).collect()
     };
     let text = |files: &[(&str, &str)], path: &str| files.iter().find(|(at, _)| *at == path).map(|(_, text)| (*text).to_owned());
-    let paths: BTreeSet<&str> = old.iter().chain(new).map(|(path, _)| *path).collect();
+    let paths: BTreeSet<&str> = old.iter().chain(new).map(|(path, _)| *path).filter(|path| !is_config(path)).collect();
     let mut differ = paths.into_iter().filter(|path| text(old, path) != text(new, path));
     let broken = !was.unread.is_empty() || !is.unread.is_empty();
-    broken || differ.any(|path| is.is_root(path) || !was.named(path) || !is.named(path) || local(&was, path) != local(&is, path))
+    broken
+        || was.configured != is.configured
+        || differ.any(|path| is.is_root(path) || !was.named(path) || !is.named(path) || local(&was, path) != local(&is, path))
 }
 
 /// Whether `new` still fits the manifests that a change touches, for the workspace of the lockfile in `folder`.
@@ -580,6 +627,10 @@ pub fn needs_every_manifest(old: &[(&str, &str)], new: &[(&str, &str)], folder: 
 /// start at the repository's root and have `/` between their parts; `folder` is one too, `""` for the root. Give every
 /// `Cargo.toml` that the change adds, edits or removes, and the one in `folder`, on each side that has them, or every
 /// `Cargo.toml` of the repository if [`needs_every_manifest`] says so.
+///
+/// Give cargo's configuration files among them, whether they differ or not, with `home` the folder of a `CARGO_HOME` in the
+/// repository, both as for [`cargo_config`](crate::cargo_config): a `[patch]` can be in one. It counts as cargo reads it when it
+/// runs in `folder`. Only that function reports a configuration that can't be read or that includes another.
 ///
 /// Everything it finds is in [`Denied::unsure`], since cargo would update the lockfile, and what it then holds isn't known here:
 /// a dependency that the package's entry doesn't have in a version and from a source that the manifest asks for, one that it
@@ -595,10 +646,11 @@ pub fn cargo_manifests(
     old: &[(&str, &str)],
     new: &[(&str, &str)],
     folder: &str,
+    home: Option<&str>,
     old_lock: &Lock,
     new_lock: &Lock,
 ) -> Result<Denied, Error> {
-    let (was, is) = (Side::new(old, folder, old_lock)?, Side::new(new, folder, new_lock)?);
+    let (was, is) = (Side::new(old, folder, home, old_lock)?, Side::new(new, folder, home, new_lock)?);
     let (mut found, mut room, mut steps) = (Denied::default(), Room::new(), Steps(STEPS));
     for (path, why) in &is.unread {
         // Another can be a template.
@@ -657,7 +709,7 @@ mod tests {
     }
 
     fn unsure(old: &str, new: &str, was: &Lock, is: &Lock) -> Vec<String> {
-        let found = cargo_manifests(&[("Cargo.toml", old)], &[("Cargo.toml", new)], "", was, is).unwrap();
+        let found = cargo_manifests(&[("Cargo.toml", old)], &[("Cargo.toml", new)], "", None, was, is).unwrap();
         assert_eq!((found.problems.len(), found.warnings.len()), (0, 0));
         found.unsure
     }
@@ -732,7 +784,7 @@ mod tests {
             let edited = format!("{root}[lints.rust]\nunsafe_code = 'forbid'\n");
             let was = [("Cargo.toml", root.as_str()), ("templates/x/Cargo.toml", old)];
             let is = [("Cargo.toml", edited.as_str()), ("templates/x/Cargo.toml", new)];
-            cargo_manifests(&was, &is, "", &lock, &lock).unwrap().unsure.len()
+            cargo_manifests(&was, &is, "", None, &lock, &lock).unwrap().unsure.len()
         };
         let broken = "[package]\nname = {{name}}\n";
         assert_eq!(judged("", broken, broken), 0);
@@ -749,7 +801,7 @@ mod tests {
         let root = "[workspace]\nmembers = ['a', 'b']\n";
         let a = |more: &str| format!("[package]\nname = 'a'\n[dependencies]\n{more}");
         let needs = |path: &str, old: &str, new: &str| {
-            needs_every_manifest(&[("Cargo.toml", root), (path, old)], &[("Cargo.toml", root), (path, new)], "")
+            needs_every_manifest(&[("Cargo.toml", root), (path, old)], &[("Cargo.toml", root), (path, new)], "", None)
         };
         assert!(!needs("a/Cargo.toml", &a(""), &a("x = '1'")));
         assert!(!needs("a/Cargo.toml", &a("b = { path = '../b' }"), &a("b = { path = '../b' }\nx = '1'")));
@@ -757,7 +809,7 @@ mod tests {
         assert!(needs("a/Cargo.toml", &a("b = { path = '../b' }"), &a("b = { path = '../b', features = ['x'] }")));
         assert!(needs("c/Cargo.toml", &a(""), &a("x = '1'")), "only another manifest leads there");
         assert!(needs("a/Cargo.toml", &a(""), "[broken"));
-        assert!(needs_every_manifest(&[("Cargo.toml", root)], &[("Cargo.toml", "[workspace]\n")], ""));
+        assert!(needs_every_manifest(&[("Cargo.toml", root)], &[("Cargo.toml", "[workspace]\n")], "", None));
     }
 
     #[test]

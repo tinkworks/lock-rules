@@ -1099,3 +1099,41 @@ fn a_manifest_that_the_lockfile_no_longer_fits_is_never_passed_in_silence() {
         assert!(out.contains("b/Cargo.toml is a link to real"), "{out}");
     }
 }
+
+#[test]
+fn a_patch_in_cargos_configuration_says_what_the_lockfile_holds() {
+    let app = |a: &str| {
+        format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\na = \"{a}\"\n[workspace]\nexclude = [\"vendor\"]\n")
+    };
+    let vendored = |more: &str| {
+        let optional = "[dependencies]\nitoa = { version = \"1\", optional = true }\n";
+        format!("[package]\nname = \"a\"\nversion = \"1.0.0\"\n{optional}[features]\nx = [\"itoa\"]\n{more}")
+    };
+    let patch = "[patch.crates-io]\na = { path = \"vendor/a\" }\n";
+    // In a `CARGO_HOME` too, whose paths start at the folder that it is in.
+    for (config, home) in [(".cargo/config.toml", None), ("home/config.toml", Some("home"))] {
+        let start = |name: &str| {
+            configured(&format!("patched-{name}-{}", home.unwrap_or("folder")), |root| {
+                put(root, "deny.toml", "[bans]\ndeny = [\"itoa\"]\n");
+                put(root, "Cargo.toml", &app("1"));
+                put(root, "vendor/a/Cargo.toml", &vendored(""));
+                put(root, config, patch);
+                let ours = "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n";
+                put(root, "Cargo.lock", &format!("version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n{ours}"));
+            })
+        };
+        let runs = configured_after(&start("fits"), home, |root| put(root, "Cargo.toml", &app("1.0.0")));
+        assert_eq!(runs, [(Some(0), String::new()), (Some(0), String::new())]);
+        for (code, out) in
+            configured_after(&start("feature"), home, |root| put(root, "vendor/a/Cargo.toml", &vendored("default = [\"x\"]\n")))
+        {
+            assert_eq!(code, Some(2));
+            assert!(out.contains("vendor/a/Cargo.toml now asks for other features"), "{out}");
+        }
+        // No manifest changes.
+        for (code, out) in configured_after(&start("gone"), home, |root| put(root, config, "")) {
+            assert_eq!(code, Some(2));
+            assert!(out.contains("app needs a 1"), "{out}");
+        }
+    }
+}

@@ -164,7 +164,7 @@ fn registry(index: &str) -> Place {
 }
 
 /// A path that a configuration names, as cargo reads it: from the folder that holds its `.cargo` folder, or a `CARGO_HOME`.
-fn based(file: &str, path: &str) -> String {
+pub(super) fn based(file: &str, path: &str) -> String {
     let base = file.rsplitn(3, '/').nth(2).unwrap_or("");
     if base.is_empty() || path.starts_with(['/', '\\']) || path.contains(':') { path.into() } else { format!("{base}/{path}") }
 }
@@ -175,7 +175,7 @@ fn parent(path: &str) -> &str {
 }
 
 /// Whether a file has a name that cargo reads its configuration from.
-fn is_config(path: &str) -> bool {
+pub(super) fn is_config(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.eq_ignore_ascii_case("config") || name.eq_ignore_ascii_case("config.toml")
 }
@@ -195,7 +195,7 @@ fn holds(outer: &str, inner: &str) -> bool {
 
 /// The configurations that cargo reads when it runs in the folder `start`, nearest first: one in each `.cargo` folder there
 /// and above it, then `CARGO_HOME`'s. Where both are there, cargo reads `config` and not `config.toml`.
-fn chain<'a>(files: &'a [(&'a str, Table)], start: &str, home: Option<&str>) -> Vec<&'a (&'a str, Table)> {
+pub(super) fn chain<'a>(files: &'a [(&'a str, Table)], start: &str, home: Option<&str>) -> Vec<&'a (&'a str, Table)> {
     let mut found = Vec::new();
     for file in files {
         let toml = !file.0.rsplit('/').next().unwrap_or("").eq_ignore_ascii_case("config");
@@ -211,7 +211,7 @@ fn chain<'a>(files: &'a [(&'a str, Table)], start: &str, home: Option<&str>) -> 
 }
 
 /// A configuration as a table, or why it can't be read.
-fn read(text: &str) -> Result<Table, String> {
+pub(super) fn read(text: &str) -> Result<Table, String> {
     if text.len() > LONGEST {
         return Err(format!("it has {} bytes, more than {LONGEST}", text.len()));
     }

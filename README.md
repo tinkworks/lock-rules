@@ -125,6 +125,8 @@ folder, if the change makes a manifest
   too.
 
 Only the manifests that cargo reads for that workspace count: its members, and the crates that a path or a `[patch]` leads to.
+A `[patch]` in cargo's configuration counts like one in the manifest, as cargo reads it in the lockfile's folder, and a change
+to it alone is looked at too.
 
 ```console
 $ lock-rules --base origin/main --deny-toml deny.toml
@@ -221,8 +223,8 @@ let report = compare(&old, &new, &["syn".to_owned()], &[Kind::Duplicate])?;
 configuration. Pass `None` if the base had none, and `Manifests::Same` only if it is proven that no
 `Cargo.toml`, `.cargo/config.toml` or `.cargo/config` differs between the two sides. Its `problems` and `warnings` are cargo-deny's, `unsure` is what only cargo-deny can answer, and
 `left` names the checks that are never made here. `cargo_config(&old, &new, "crates/x", None, &deny)` judges a change to cargo's configuration
-files, given as their paths and texts on each side. `cargo_manifests(&old, &new, "crates/x", &old_lock, &new_lock)` finds
-where the lockfile no longer fits the manifests that changed, given in the same way;
+files, given as their paths and texts on each side. `cargo_manifests(&old, &new, "crates/x", None, &old_lock, &new_lock)` finds
+where the lockfile no longer fits the manifests that changed, given in the same way with cargo's configuration files among them;
 `needs_every_manifest` says when it has to be given the others too.
 
 `stale(&lock, &with, "Cargo.lock")` is the other check. The library takes text and returns its answer: it doesn't read
@@ -254,9 +256,10 @@ quote any part of the lockfile.
   repository, in `CARGO_*` variables or in `--config`, a `CARGO_HOME` in the repository unless `CARGO_HOME` names it where
   lock-rules runs, and, for the files on disk, a manifest in a folder marked as a cache (`CACHEDIR.TAG`), as cargo's `target`
   is. A `.cargo` folder, a `CARGO_HOME` and the current folder and those above it count whatever marks them.
-- Whether the lockfile fits is looked at only with `--deny-toml`, and only for manifests that changed: a lockfile that was edited
-  by hand beside the same manifests passes, and so does one that no longer fitted before the change. A manifest behind a symlink
-  that stays the same isn't looked at. A build with `--locked` in CI finds all of these.
+- Whether the lockfile fits is looked at only with `--deny-toml`, and only for what changed in the manifests and in a `[patch]` of
+  cargo's configuration: a lockfile that was edited by hand beside the same manifests passes, and so does one that no longer
+  fitted before the change. A manifest behind a symlink that stays the same isn't looked at, nor is a `[patch]` in a `.cargo`
+  folder below the lockfile's. A build with `--locked` in CI finds these, if it runs where that configuration counts.
 - Without `--deny-toml`, cargo's configuration isn't read: a source replacement leaves the lockfile as it was, and passes.
 - "Locked in 2 versions" doesn't always mean compiled twice: cargo also locks packages that nothing turns on.
   `cargo tree --workspace --all-features --target all -i num-bigint@0.4.8` prints nothing for one that is never built. With
