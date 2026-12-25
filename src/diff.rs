@@ -388,15 +388,30 @@ impl Report {
     }
 }
 
+fn checksum_changed(name: &str, version: &str) -> String {
+    format!("{name} {version}: the checksum changed but the version didn't")
+}
+
+/// Why the two can't be compared, and after it each checksum that changed without its version: finding those takes no
+/// dependencies, and a reader who fixes only the reason wouldn't hear of them until the next run.
+pub(crate) fn with_checksums(Error(why): Error, old: &Lock, new: &Lock) -> Error {
+    let both = new.crates.iter().filter_map(|(name, is)| Some((name, old.crates.get(name)?, is)));
+    let changed = both.flat_map(|(name, was, is)| {
+        let changed = is.iter().filter(|(key, checksum)| was.get(*key).is_some_and(|before| before != *checksum));
+        changed.map(move |((version, _), _)| checksum_changed(name, version))
+    });
+    Room::new().join(std::iter::once(why).chain(changed), "; ").map_or_else(|full| full, Error)
+}
+
 /// What changed from `old` to `new`, and which parts need a person. What `old` already had isn't reported.
 ///
 /// More versions of a crate in `allow_duplicate` are accepted. Findings of a kind in `warn` become warnings; a checksum
 /// that changed without the version is always a problem. If `old` had no source at all, no source counts as new.
 ///
 /// Fails if an entry in a package's `dependencies` in `new` matches no package, or several, or if the report would hold more
-/// than 4 MB of text.
+/// than 4 MB of text. The error for such an entry also names each checksum that changed without its version.
 pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]) -> Result<Report, Error> {
-    let found = new.dependents()?;
+    let found = new.dependents().map_err(|why| with_checksums(why, old, new))?;
     let (mut report, mut room) = (Report::default(), Room::new());
     let none = Versions::new();
     let known = old.sources();
@@ -456,7 +471,7 @@ pub fn compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind]
             if let Some(before) = was.get(&(version.clone(), source.clone()))
                 && before != checksum
             {
-                room.push(&mut report.problems, format!("{name} {version}: the checksum changed but the version didn't"))?;
+                room.push(&mut report.problems, checksum_changed(name, version))?;
             }
             if source.is_none() && !had_local && !from.is_empty() {
                 let line = if let Some(first) = first_local {
@@ -989,6 +1004,25 @@ mod tests {
         assert_eq!(refused("zz"), "\"zz\", a dependency of app 0.1.0, matches 0 packages");
         assert_eq!(refused("b 3.0.0"), "\"b 3.0.0\", a dependency of app 0.1.0, matches 0 packages");
         assert_eq!(refused("b"), "\"b\", a dependency of app 0.1.0, matches 2 packages");
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_resolved_hides_no_changed_checksum() {
+        let old = lock(&[("a", "1.0.0", REGISTRY, "x"), ("b", "1.0.0", REGISTRY, "x"), ("c", "1.0.0", REGISTRY, "x")]);
+        let new = |entry: &str| {
+            let package = |name: &str, version: &str, checksum: &str| {
+                format!("[[package]]\nname = '{name}'\nversion = '{version}'\nsource = '{REGISTRY}'\nchecksum = '{checksum}'\n")
+            };
+            let app = format!("version = 4\n[[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['{entry}']\n");
+            // `b` only gains a version, whose checksum is no change.
+            let rest = [("a", "1.0.0", "y"), ("b", "1.0.0", "x"), ("b", "2.0.0", "y"), ("c", "1.0.0", "y")];
+            Lock::parse(&(app + &rest.map(|(name, version, checksum)| package(name, version, checksum)).concat())).unwrap()
+        };
+        let checksums = "a 1.0.0: the checksum changed but the version didn't; c 1.0.0: the checksum changed but the version didn't";
+        for (entry, n) in [("b", 2), ("zz", 0)] {
+            let error = compare(&old, &new(entry), &[], &[]).unwrap_err().to_string();
+            assert_eq!(error, format!("\"{entry}\", a dependency of app 0.1.0, matches {n} packages; {checksums}"));
+        }
     }
 
     #[test]
