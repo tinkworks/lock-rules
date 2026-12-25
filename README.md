@@ -121,7 +121,8 @@ folder, if the change makes a manifest
   longer ask for one that is there;
 - hold a package or a version of one that isn't locked, or a `[patch]` that isn't;
 - turn on a feature of a dependency whose own entry stays the same: the lockfile looks alike whether that needs no other crate
-  or nobody updated it.
+  or nobody updated it. For a path crate that isn't a member, a change to its own `[features]` or to what is optional counts
+  too.
 
 ```console
 $ lock-rules --base origin/main --deny-toml deny.toml

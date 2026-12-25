@@ -46,7 +46,8 @@ impl<'a> From<'a> {
         } else if spec.get("path").is_some() {
             Self::Path
         } else {
-            Self::Registry(text("registry").or_else(|| text("registry-index")))
+            // `crates-io` is the name that cargo itself gives to it.
+            Self::Registry(text("registry").or_else(|| text("registry-index")).filter(|name| *name != "crates-io"))
         }
     }
 
@@ -102,6 +103,9 @@ struct Need<'a> {
     name: &'a str,
     version: Option<&'a str>,
     from: From<'a>,
+    /// The path of a local one, and whether it starts at the workspace's root and not at the manifest.
+    path: Option<(&'a str, bool)>,
+    optional: bool,
     /// What it turns on, `default` too unless that is turned off.
     features: BTreeSet<&'a str>,
 }
@@ -122,6 +126,8 @@ impl<'a> Need<'a> {
             name: base.get("package").and_then(Value::as_str).unwrap_or(key),
             version: base.as_str().or_else(|| base.get("version")?.as_str()),
             from: From::of(base),
+            path: base.get("path").and_then(Value::as_str).map(|path| (path, inherits)),
+            optional: spec.get("optional").and_then(Value::as_bool) == Some(true),
             features,
         }
     }
@@ -267,6 +273,13 @@ impl<'a> Side<'a> {
         self.named(path) || self.workspace().is_some() && inside && !self.excluded(path)
     }
 
+    /// Whether a dependency of the manifest at `path` is a member, and so has all its features on already.
+    fn needs_member(&self, path: &str, need: &Need) -> bool {
+        let Some((to, shared)) = need.path else { return false };
+        let at = joined(if shared { self.folder } else { folder(path) }, to);
+        at.is_some_and(|at| self.member(&at.iter().map(String::as_str).chain(["Cargo.toml"]).collect::<Vec<_>>().join("/")))
+    }
+
     /// The name and the version of the package in a manifest; no version if it takes that from another workspace.
     fn package<'t>(&'t self, table: &'t Table) -> Option<(&'t str, Option<&'t str>)> {
         let package = table.get("package").or_else(|| table.get("project"))?;
@@ -364,6 +377,12 @@ impl<'a> Side<'a> {
         Ok(found)
     }
 
+    /// The names, versions and sources that a package of our own needs.
+    fn below(&self, package: &str) -> BTreeSet<(&str, &str, Option<&str>)> {
+        let below = self.own(package).into_iter().flat_map(|i| &self.below[i]).map(|&j| &self.lock.packages[j]);
+        below.map(|p| (p.name.as_str(), p.version.as_str(), p.source.as_deref())).collect()
+    }
+
     /// What the lockfile says about a dependency of a package: each version, its source and what it needs.
     fn entries(&self, package: &str, dependency: &str) -> BTreeSet<Entry<'_>> {
         let below = self.own(package).into_iter().flat_map(|i| &self.below[i]).map(|&j| (j, &self.lock.packages[j]));
@@ -384,12 +403,20 @@ fn unseen(path: &str, was: &Side, is: &Side) -> Vec<String> {
     }
     let mut now: BTreeMap<&str, (BTreeSet<&str>, From)> = BTreeMap::new();
     for need in is.needs(path, after) {
-        // Every feature of a member counts already.
-        if need.from != From::Path || is.workspace().is_none() {
+        if !is.needs_member(path, &need) {
             now.entry(need.name).or_insert_with(|| (BTreeSet::new(), need.from)).0.extend(need.features);
         }
     }
     let mut found = Vec::new();
+    // Of a crate that isn't a member, cargo locks only what the features that are on need.
+    let features = |side: &Side, table: &Table| {
+        let needs = side.needs(path, table).into_iter();
+        let optional: BTreeSet<String> = needs.filter(|need| need.optional).map(|need| need.key.to_owned()).collect();
+        (table.get("features").cloned(), optional)
+    };
+    if !is.member(path) && features(was, before) != features(is, after) && !is.own(name).is_empty() && was.below(name) == is.below(name) {
+        found.push(shown(&format!("other features or optional dependencies in {name}")));
+    }
     for (dependency, (features, from)) in now {
         let Some((had, came)) = old.get(dependency) else { continue };
         let new: Vec<&str> = features.difference(had).copied().collect();
@@ -421,7 +448,8 @@ fn unseen(path: &str, was: &Side, is: &Side) -> Vec<String> {
 /// Everything it finds is in [`Denied::unsure`], since cargo would update the lockfile, and what it then holds isn't known here:
 /// a dependency that the package's entry doesn't have in a version and from a source that the manifest asks for, one that it
 /// has and the manifest doesn't, a package or a version of one that isn't locked, a `[patch]` that isn't, a feature that is
-/// turned on for a crate whose entry stayed the same, and a manifest that can't be read. What was so before isn't reported, nor
+/// turned on for a crate whose entry stayed the same, other features of a path crate that isn't a member, and a manifest that
+/// can't be read, unless it stayed the same and `members` doesn't name it. What was so before isn't reported, nor
 /// is a manifest that is gone: cargo takes a lockfile that still has its package. A manifest of another workspace doesn't
 /// count, unless its package has the name of one in this lockfile.
 ///
@@ -437,6 +465,11 @@ pub fn cargo_manifests(
     let (was, is) = (Side::new(old, folder, old_lock)?, Side::new(new, folder, new_lock)?);
     let (mut found, mut room, mut steps) = (Denied::default(), Room::new(), Steps(STEPS));
     for (path, why) in &is.unread {
+        // One that nobody touched and that the workspace doesn't name can be a template, and was read only for the root's sake.
+        let text = |files: &[(&str, &str)]| files.iter().find(|(at, _)| at == path).map(|(_, text)| (*text).to_owned());
+        if !is.named(path) && text(old) == text(new) {
+            continue;
+        }
         room.push(&mut found.unsure, format!("can't tell: {} can't be read: {why}", shown(path)))?;
     }
     for (path, table) in &is.manifests {
@@ -552,6 +585,22 @@ mod tests {
             assert!(found.len() == 1 && found[0].starts_with("can't tell: Cargo.toml can't be read: "), "{found:?}");
         }
         assert_eq!(unsure(APP, &app("[package.metadata.a.b.c.d]\nx = 1\n"), &lock, &lock), [""; 0], "other tools nest deeper");
+    }
+
+    #[test]
+    fn a_manifest_nobody_touched_is_no_doubt_when_it_cannot_be_read() {
+        let lock = lock(&[]);
+        let judged = |root: &str, old: &str, new: &str| {
+            let root = app(root);
+            let edited = format!("{root}[lints.rust]\nunsafe_code = 'forbid'\n");
+            let was = [("Cargo.toml", root.as_str()), ("templates/x/Cargo.toml", old)];
+            let is = [("Cargo.toml", edited.as_str()), ("templates/x/Cargo.toml", new)];
+            cargo_manifests(&was, &is, "", &lock, &lock).unwrap().unsure.len()
+        };
+        let broken = "[package]\nname = {{name}}\n";
+        assert_eq!(judged("", broken, broken), 0);
+        assert_eq!(judged("", "", broken), 1, "the change broke it");
+        assert_eq!(judged("[workspace]\nmembers = ['templates/*']\n", broken, broken), 1, "a member may take what the root changed");
     }
 
     #[test]

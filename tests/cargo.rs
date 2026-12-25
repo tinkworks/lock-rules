@@ -297,7 +297,8 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
          g = {{ package = 'a', {git}, branch = 'we#ird+(a)' }}\n[target.'cfg(windows)'.dependencies]\nf_g = '=1.0.0'\n"
     );
     let two = "[package]\nname = 'two'\nversion = '0.1.0'\nedition = '2021'\n[dev-dependencies]\napp = { path = '../..' }\n";
-    let out = "[package]\nname = 'out'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\na = '1'\n[dev-dependencies]\nb = '0.1'\n";
+    let out = "[package]\nname = 'out'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\na = '1'\n\
+               e = { package = 'c', version = '1', optional = true }\n[dev-dependencies]\nb = '0.1'\n[features]\nx = ['e']\n";
     let base: Files =
         [("Cargo.toml", app.into()), ("one/Cargo.toml", one), ("crates/two/Cargo.toml", two.into()), ("out/Cargo.toml", out.into())].into();
     let lock = locked(&world, &at, &base);
@@ -332,6 +333,17 @@ fn a_manifest_that_cargo_would_change_the_lockfile_for_is_reported() {
         // Outside the workspace, only cargo there needs what is for development.
         ("out/Cargo.toml", "b = '0.1'", "b = '3'", true),
         ("out/Cargo.toml", "a = '1'", "a = '3'", false),
+        // Its features count only if something turns them on.
+        ("Cargo.toml", "path = 'out' }", "path = 'out', features = ['x'] }", false),
+        ("out/Cargo.toml", "[features]", "[features]\ndefault = ['x']", false),
+        (
+            "out/Cargo.toml",
+            ", optional = true }\n[dev-dependencies]\nb = '0.1'\n[features]\nx = ['e']\n",
+            " }\n[dev-dependencies]\nb = '0.1'\n",
+            false,
+        ),
+        ("out/Cargo.toml", "a = '1'", "a = { version = '1', optional = true }", false),
+        ("Cargo.toml", "a = '1'", "a = { version = '1', registry = 'crates-io' }", true),
     ];
     for (path, from, to, ok) in edits {
         let mut new = base.clone();
