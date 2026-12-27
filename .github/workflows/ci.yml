@@ -82,12 +82,12 @@ jobs:
     steps:
       # The code, the pinned toolchain and the dependencies, at the same time. A cache that fails is a warning. This commit
       # pins the binary of 0.2.0; the release's own tag pins an older one.
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit and its base
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152,cargo-deny@0.22.2
       - if: ${{ !inputs.test }}
@@ -137,7 +137,7 @@ jobs:
           fi
           echo "baseline=$latest" >>"$GITHUB_OUTPUT"
       - if: steps.api.outputs.baseline
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-semver-checks@0.51.0
       - if: steps.api.outputs.baseline
@@ -173,7 +173,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       # The code, and the sibling tools at the versions ci-setup pins; nothing here compiles.
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 0 # with the tags, to tell whether a version was released
@@ -181,7 +181,7 @@ jobs:
           tools: |
             release-plan
             repo-rules
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
@@ -212,7 +212,7 @@ jobs:
       - run: shellcheck scripts/*.sh
       - run: typos
       # A required check that never reports blocks every merge: each workflow that posts `ci` must run on every event the branch rules wait for.
-      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - uses: tinkworks/ci-verdict@7dd06fdcbe315bd026cd6860099b45388f59252d # v0.5.0
       - run: ci-verdict workflows
 
   # The one check to require. On main it also lists the merges this run covers.
@@ -225,7 +225,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - uses: tinkworks/ci-verdict@7dd06fdcbe315bd026cd6860099b45388f59252d # v0.5.0
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -237,4 +237,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+        uses: tinkworks/ci-verdict/red-main@7dd06fdcbe315bd026cd6860099b45388f59252d # v0.5.0
