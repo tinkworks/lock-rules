@@ -217,6 +217,7 @@ jobs:
           case $code in
             0) ;;
             1) echo "::warning title=nagz::it found something in this change; this step's log has it, and names any file it couldn't check" ;;
+            2 | 3) echo "::warning title=nagz::exit $code: nothing was checked; this step's log says why (3: git couldn't answer)" ;;
             *) echo "::warning title=nagz::exit $code: it couldn't check everything; this step's log says what" ;;
           esac
       # Merging a version change publishes it, so say so before the merge.
