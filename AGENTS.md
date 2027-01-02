@@ -49,7 +49,7 @@ CI also runs the example in the library's docs (`cargo test --doc`), `cargo semv
 released yet, `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck, typos and `repo-rules check`, which holds
 the rules here that text can check (`repo-rules.toml`). On a pull request that changes the version,
 `release-plan` says whether merging it releases. On every pull request, `nagz` looks for clippy's lints in what
-the change adds: it is advisory, only warns and never fails the job. `ci` is the one check to require.
+the change adds: a finding fails the job. `ci` is the one check to require.
 
 ## Releasing
 
